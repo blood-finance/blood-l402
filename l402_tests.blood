@@ -1,0 +1,864 @@
+namespace blood_l402
+
+priv fn make_bech32_data(len: u64) -> str {
+    let alphabet: [u8] = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        out.push_byte(alphabet[i % 32])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn make_bolt11(hrp: str, data_len: u64) -> str {
+    let data: str = make_bech32_data(data_len)
+    "${hrp}1${data}"
+}
+
+priv fn make_test_key(tag: u8) -> [u8; 32] {
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        k[i] = tag + i.to_u8()
+    }
+    k
+}
+
+priv fn make_test_preimage(tag: u8) -> [u8; 32] {
+    let p: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        p[i] = tag ^ (i.to_u8() * 7u8 + 3u8)
+    }
+    p
+}
+
+priv fn make_valid_macaroon_b64(root_key: [u8; 32], preimage: [u8; 32]) -> str fails { Error } {
+    let pay_hash: [u8; 32] = std.crypto.sha256(preimage)
+    let token_id: [u8; 32] = make_test_key(0xA0u8)
+    let id: Vec<u8> = encode_l402_identifier(pay_hash, token_id)
+    let mac: Macaroon = mint_macaroon(root_key, "api.blood-finance.dev", id)
+    add_first_party_caveat(mut mac, "service=quotes")?
+    add_first_party_caveat(mut mac, "path_prefix=/v1/")?
+    add_first_party_caveat(mut mac, "expires_at=1800000000")?
+    add_first_party_caveat(mut mac, "max_sats=500")?
+    encode_macaroon_base64(mac)?
+}
+
+// =============================================================================
+// 1. Macaroon Mint, Attenuation, Verification, Caveats, and V2 Wire Codec
+// =============================================================================
+
+test "macaroon mint, attenuation, verification, tamper detection, and caveat boundaries" {
+    let root_key: [u8; 32] = make_test_key(0x11u8)
+    let wrong_key: [u8; 32] = make_test_key(0x22u8)
+    let id: [u8] = "l402-token-001"
+    let mac: Macaroon = mint_macaroon(root_key, "https://api.example.com", id)
+    assert mac.location == "https://api.example.com"
+    assert mac.caveats.len() == 0
+
+    let base_ctx: VerifyContext = VerifyContext {
+        now_unix: 1_750_000_000,
+        service: "market-data",
+        path: "/v1/ticks/btcusd",
+        invoice_sats: 100,
+    }
+    // Unattenuated macaroon verifies with correct root key, fails with wrong key.
+    verify_macaroon(mac, root_key, base_ctx)?
+    assert (try verify_macaroon(mac, wrong_key, base_ctx)) == .Err(Error.InvalidSignature)
+
+    // Attenuate with all 4 supported first-party caveats.
+    add_first_party_caveat(mut mac, "expires_at=1750000001")?
+    add_first_party_caveat(mut mac, "service=market-data")?
+    add_first_party_caveat(mut mac, "path_prefix=/v1/ticks")?
+    add_first_party_caveat(mut mac, "max_sats=100")?
+    assert mac.caveats.len() == 4
+
+    // Exact passing boundaries: now_unix == exp - 1, invoice_sats == max_sats.
+    verify_macaroon(mac, root_key, base_ctx)?
+
+    // Tampered signature fails InvalidSignature.
+    let bad_sig_mac: Macaroon = mac.clone()
+    bad_sig_mac.signature[31] = bad_sig_mac.signature[31] ^ 0x01u8
+    assert (try verify_macaroon(bad_sig_mac, root_key, base_ctx)) == .Err(Error.InvalidSignature)
+
+    // Tampered identifier fails InvalidSignature.
+    let bad_id_mac: Macaroon = mac.clone()
+    bad_id_mac.identifier[0] = bad_id_mac.identifier[0] ^ 0x01u8
+    assert (try verify_macaroon(bad_id_mac, root_key, base_ctx)) == .Err(Error.InvalidSignature)
+
+    // Reordered caveats fail InvalidSignature (HMAC chain order matters!).
+    let swapped: Macaroon = mac.clone()
+    let c0: str = swapped.caveats[0].clone()
+    swapped.caveats[0] = swapped.caveats[1].clone()
+    swapped.caveats[1] = c0
+    assert (try verify_macaroon(swapped, root_key, base_ctx)) == .Err(Error.InvalidSignature)
+
+    // Stripped caveat fails InvalidSignature.
+    let stripped: Macaroon = mac.clone()
+    let _ = stripped.caveats.pop()?
+    assert (try verify_macaroon(stripped, root_key, base_ctx)) == .Err(Error.InvalidSignature)
+
+    // Caveat boundary rejections:
+    // 1. expires_at: now_unix == expires_at -> expired!
+    let exp_exact: VerifyContext = VerifyContext { now_unix: 1_750_000_001, ..base_ctx.clone() }
+    assert (try verify_macaroon(mac, root_key, exp_exact)) == .Err(Error.UnsatisfiedCaveat)
+    let exp_after: VerifyContext = VerifyContext { now_unix: 1_750_000_002, ..base_ctx.clone() }
+    assert (try verify_macaroon(mac, root_key, exp_after)) == .Err(Error.UnsatisfiedCaveat)
+
+    // 2. service mismatch
+    let bad_svc: VerifyContext = VerifyContext { service: "other", ..base_ctx.clone() }
+    assert (try verify_macaroon(mac, root_key, bad_svc)) == .Err(Error.UnsatisfiedCaveat)
+
+    // 3. path_prefix mismatch
+    let bad_path: VerifyContext = VerifyContext { path: "/v2/ticks/btcusd", ..base_ctx.clone() }
+    assert (try verify_macaroon(mac, root_key, bad_path)) == .Err(Error.UnsatisfiedCaveat)
+
+    // 4. max_sats exceeded by 1 sat
+    let over_sats: VerifyContext = VerifyContext { invoice_sats: 101, ..base_ctx.clone() }
+    assert (try verify_macaroon(mac, root_key, over_sats)) == .Err(Error.UnsatisfiedCaveat)
+
+    // 5. Canonical zero works for max_sats=0
+    let zero_mac: Macaroon = mint_macaroon(root_key, "", id)
+    add_first_party_caveat(mut zero_mac, "max_sats=0")?
+    verify_macaroon(zero_mac, root_key, VerifyContext { now_unix: 0, invoice_sats: 0 })?
+    assert (try verify_macaroon(zero_mac, root_key, VerifyContext { now_unix: 0, invoice_sats: 1 })) == .Err(Error.UnsatisfiedCaveat)
+}
+
+test "macaroon fail-closed on unknown, malformed, or overflow caveats and MAX_CAVEATS enforcement" {
+    let root_key: [u8; 32] = make_test_key(0x33u8)
+    let ctx: VerifyContext = VerifyContext {
+        now_unix: 100,
+        service: "api",
+        path: "/v1",
+        invoice_sats: 10,
+    }
+    let bad_caveats: [str; 12] = [
+        "unknown_key=123",
+        "role=admin",
+        "no_equals_sign",
+        "=missing_key",
+        "service=",
+        "path_prefix=",
+        "expires_at=",
+        "expires_at=01000",
+        "expires_at=100a",
+        "expires_at=99999999999999999999999999",
+        "max_sats=00",
+        "max_sats=-5",
+    ]
+    for i in 0..12 {
+        let m: Macaroon = mint_macaroon(root_key, "loc", "id")
+        add_first_party_caveat(mut m, bad_caveats[i])?
+        assert (try verify_macaroon(m, root_key, ctx)) == .Err(Error.UnsatisfiedCaveat)
+    }
+
+    // MAX_CAVEATS == 32 succeeds; 33rd fails TooManyCaveats in add, verify, encode, and decode!
+    let full: Macaroon = mint_macaroon(root_key, "loc", "id")
+    for _ in 0..MAX_CAVEATS {
+        add_first_party_caveat(mut full, "service=api")?
+    }
+    verify_macaroon(full, root_key, ctx)?
+    let b64_full: str = encode_macaroon_base64(full)?
+    let dec_full: Macaroon = decode_macaroon_base64(b64_full)?
+    assert dec_full == full
+    assert (try add_first_party_caveat(mut full, "service=api")) == .Err(Error.TooManyCaveats)
+
+    // Hand-constructed 33 caveats fails verify and encode.
+    let too_many: Macaroon = full.clone()
+    too_many.caveats.push("service=api")
+    assert (try verify_macaroon(too_many, root_key, ctx)) == .Err(Error.TooManyCaveats)
+    assert (try encode_macaroon_bytes(too_many)) == .Err(Error.TooManyCaveats)
+}
+
+test "macaroon V2 binary and canonical Base64 roundtrip, 2-byte varints, and malformed frame rejections" {
+    let root_key: [u8; 32] = make_test_key(0x44u8)
+
+    // Roundtrip with empty location AND with >128 byte location/identifier (exercises 2-byte varint!)
+    // Exact 128-byte varint boundary (v == 128 -> b0 == 0x80, b1 == 0x01) + >128 byte roundtrip
+    let exact128_id: Vec<u8> = Vec.filled(128, 'k')
+    let m_128: Macaroon = mint_macaroon(root_key, "", exact128_id)
+    let raw_128: Vec<u8> = encode_macaroon_bytes(m_128)?
+    assert decode_macaroon_bytes(raw_128)? == m_128
+    assert raw_128[2] == 0x80u8 && raw_128[3] == 0x01u8
+
+    // Exact MAX_MACAROON_BYTES (8192 binary bytes) & MAX_MACAROON_B64_BYTES (10924 base64 bytes) succeed!
+    // 1 ver + 1 id_tag + 2 id_varint + 8152 id + 1 hdr_eos + 1 cav_eos + 1 sig_tag + 1 sig_len + 32 sig = 8192
+    let exact_max_id: Vec<u8> = Vec.filled(8152, 'm')
+    let m_exact_max: Macaroon = mint_macaroon(root_key, "", exact_max_id)
+    let raw_exact_max: Vec<u8> = encode_macaroon_bytes(m_exact_max)?
+    assert raw_exact_max.len() == MAX_MACAROON_BYTES
+    assert decode_macaroon_bytes(raw_exact_max)? == m_exact_max
+    let b64_exact_max: str = encode_macaroon_base64(m_exact_max)?
+    assert b64_exact_max.len() == MAX_MACAROON_B64_BYTES
+    assert decode_macaroon_base64(b64_exact_max)? == m_exact_max
+
+    // Exact MAX_MACAROON_BYTES (8192) with a 128-byte location + 1 caveat exercises exact varint & caveat length accounting!
+    // 1 ver + (1+2+128 loc) + (1+2+8009 id) + 1 hdr_eos + (1+1+9 cav + 1 cav_eos) + 1 list_eos + 34 sig = 8192
+    let loc128_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    for _ in 0..128 { loc128_buf.push_byte('L') }
+    let loc128: str = loc128_buf.to_str() ?? ""
+    let id8009: Vec<u8> = Vec.filled(8009, 'i')
+    let m_exact_cav: Macaroon = mint_macaroon(root_key, loc128, id8009)
+    add_first_party_caveat(mut m_exact_cav, "service=x")?
+    let raw_exact_cav: Vec<u8> = encode_macaroon_bytes(m_exact_cav)?
+    assert raw_exact_cav.len() == MAX_MACAROON_BYTES
+    assert decode_macaroon_bytes(raw_exact_cav)? == m_exact_cav
+
+    let long_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200)
+    for i in 0..200 {
+        long_buf.push_byte('a' + (i % 26).to_u8())
+    }
+    let long_str: str = long_buf.to_str() ?? ""
+    let m_long: Macaroon = mint_macaroon(root_key, long_str, long_str)
+    add_first_party_caveat(mut m_long, "path_prefix=/${long_str}")?
+    let b64_long: str = encode_macaroon_base64(m_long)?
+    let dec_long: Macaroon = decode_macaroon_base64(b64_long)?
+    assert dec_long == m_long
+
+    let m_noloc: Macaroon = mint_macaroon(root_key, "", "id-only")
+    let raw_noloc: Vec<u8> = encode_macaroon_bytes(m_noloc)?
+    let dec_noloc: Macaroon = decode_macaroon_bytes(raw_noloc)?
+    assert dec_noloc == m_noloc
+
+    // Empty / wrong version / truncated / trailing bytes
+    assert (try decode_macaroon_bytes([])) == .Err(Error.InvalidMacaroonEncoding)
+    let bad_ver: Vec<u8> = raw_noloc.clone()
+    bad_ver[0] = 1u8
+    assert (try decode_macaroon_bytes(bad_ver)) == .Err(Error.InvalidMacaroonEncoding)
+
+    let with_trailer: Vec<u8> = raw_noloc.clone()
+    with_trailer.push(0u8)
+    assert (try decode_macaroon_bytes(with_trailer)) == .Err(Error.InvalidMacaroonEncoding)
+
+    // Every prefix truncation of a valid macaroon with location + caveat fails InvalidMacaroonEncoding!
+    let m_with_loc: Macaroon = mint_macaroon(root_key, "loc", "id")
+    add_first_party_caveat(mut m_with_loc, "service=x")?
+    let raw_loc: Vec<u8> = encode_macaroon_bytes(m_with_loc)?
+    for cut in 0..raw_loc.len() {
+        let trunc: Vec<u8> = raw_loc.slice(0, cut)
+        assert (try decode_macaroon_bytes(trunc)) == .Err(Error.InvalidMacaroonEncoding)
+    }
+
+    // Complete-frame malformed mutations (all 32 signature bytes intact so ONLY the targeted guard rejects them!)
+    // 1. Empty location packet (tag 0x01 len 0x00) inserted before complete valid payload
+    let empty_loc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    empty_loc.push_byte(2u8)
+    empty_loc.push_byte(1u8)
+    empty_loc.push_byte(0u8)
+    for i in 1..raw_noloc.len() { empty_loc.push_byte(raw_noloc[i]) }
+    assert (try decode_macaroon_bytes(std.bytes.Bytes.into_vec(move empty_loc))) == .Err(Error.InvalidMacaroonEncoding)
+
+    // 2. Invalid UTF-8 in location (0xFF) on complete valid payload
+    let bad_utf8_loc: Vec<u8> = raw_loc.clone()
+    bad_utf8_loc[3] = 0xFFu8
+    assert (try decode_macaroon_bytes(bad_utf8_loc)) == .Err(Error.InvalidMacaroonEncoding)
+
+    // 3. Wrong identifier tag (0x03 instead of 0x02) on complete valid payload
+    let bad_id_tag: Vec<u8> = raw_noloc.clone()
+    bad_id_tag[1] = 3u8
+    assert (try decode_macaroon_bytes(bad_id_tag)) == .Err(Error.InvalidMacaroonEncoding)
+
+    // 4. Wrong header EOS (0x09 instead of 0x00) on complete valid payload
+    let bad_hdr_eos: Vec<u8> = raw_noloc.clone()
+    bad_hdr_eos[10] = 9u8
+    assert (try decode_macaroon_bytes(bad_hdr_eos)) == .Err(Error.InvalidMacaroonEncoding)
+
+    // 5. Unknown caveat tag (0x04 instead of 0x02) on complete valid payload with caveat
+    let bad_cav_tag: Vec<u8> = raw_loc.clone()
+    // raw_loc = [2, 1,3,'l','o','c', 2,2,'i','d', 0, 2,9,'s','e','r','v','i','c','e','=','x', 0, 0, 6,32,...]
+    assert bad_cav_tag[11] == 2u8
+    bad_cav_tag[11] = 4u8
+    assert (try decode_macaroon_bytes(bad_cav_tag)) == .Err(Error.InvalidMacaroonEncoding)
+
+    // 6. Invalid UTF-8 in caveat on complete valid payload
+    let bad_cav_utf8: Vec<u8> = raw_loc.clone()
+    bad_cav_utf8[13] = 0xFFu8
+    assert (try decode_macaroon_bytes(bad_cav_utf8)) == .Err(Error.InvalidMacaroonEncoding)
+
+    // 7. Wrong caveat EOS (0x09 instead of 0x00) on complete valid payload
+    let bad_cav_eos: Vec<u8> = raw_loc.clone()
+    assert bad_cav_eos[22] == 0u8
+    bad_cav_eos[22] = 9u8
+    assert (try decode_macaroon_bytes(bad_cav_eos)) == .Err(Error.InvalidMacaroonEncoding)
+
+    // 8. Wrong signature tag (0x07) and wrong signature length (31) rejected.
+    let bad_sig_tag: Vec<u8> = raw_noloc.clone()
+    bad_sig_tag[bad_sig_tag.len() - 34] = 7u8
+    assert (try decode_macaroon_bytes(bad_sig_tag)) == .Err(Error.InvalidMacaroonEncoding)
+    let short_sig: Vec<u8> = raw_noloc.slice(0, raw_noloc.len() - 1)
+    short_sig[short_sig.len() - 32] = 31u8
+    assert (try decode_macaroon_bytes(short_sig)) == .Err(Error.InvalidMacaroonEncoding)
+
+    // Truncated 2-byte varint, overlong varint (0x80, 0x00), 3-byte varint (0x80, 0x80),
+    // exact 8192 varint (0x80, 0x40 -> truncated InvalidMacaroonEncoding), and 8193 varint (0x81, 0x40 -> MacaroonTooLarge).
+    assert (try decode_macaroon_bytes([2u8, 2u8, 0x80u8])) == .Err(Error.InvalidMacaroonEncoding)
+    assert (try decode_macaroon_bytes([2u8, 2u8, 0x80u8, 0x00u8])) == .Err(Error.InvalidMacaroonEncoding)
+    assert (try decode_macaroon_bytes([2u8, 2u8, 0x80u8, 0x80u8])) == .Err(Error.InvalidMacaroonEncoding)
+    assert (try decode_macaroon_bytes([2u8, 2u8, 0x80u8, 0x40u8])) == .Err(Error.InvalidMacaroonEncoding)
+    assert (try decode_macaroon_bytes([2u8, 2u8, 0x81u8, 0x40u8])) == .Err(Error.MacaroonTooLarge)
+
+    // Raw binary > MAX_MACAROON_BYTES (8193 bytes) fails MacaroonTooLarge.
+    let giant_raw: Vec<u8> = Vec.filled(MAX_MACAROON_BYTES + 1, 0u8)
+    assert (try decode_macaroon_bytes(giant_raw)) == .Err(Error.MacaroonTooLarge)
+
+    // Encoding a macaroon whose total size > MAX_MACAROON_BYTES fails MacaroonTooLarge.
+    let over_max_id: Vec<u8> = Vec.filled(8153, 'x')
+    let m_big: Macaroon = mint_macaroon(root_key, "", over_max_id)
+    assert (try encode_macaroon_bytes(m_big)) == .Err(Error.MacaroonTooLarge)
+
+    // Decode 33 caveats in raw binary fails TooManyCaveats.
+    let raw_33: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    raw_33.push_byte(2u8)
+    raw_33.push_byte(2u8)
+    raw_33.push_byte(1u8)
+    raw_33.push_byte('a')
+    raw_33.push_byte(0u8)
+    for _ in 0..33 {
+        raw_33.push_byte(2u8)
+        raw_33.push_byte(1u8)
+        raw_33.push_byte('c')
+        raw_33.push_byte(0u8)
+    }
+    raw_33.push_byte(0u8)
+    assert (try decode_macaroon_bytes(std.bytes.Bytes.into_vec(move raw_33))) == .Err(Error.TooManyCaveats)
+
+    // Base64 rejections: empty, non-multiple of 4, invalid chars, oversized (> MAX_MACAROON_B64_BYTES even with invalid chars!).
+    assert (try decode_macaroon_base64("")) == .Err(Error.InvalidMacaroonEncoding)
+    assert (try decode_macaroon_base64("abc")) == .Err(Error.InvalidMacaroonEncoding)
+    assert (try decode_macaroon_base64("!!!!")) == .Err(Error.InvalidMacaroonEncoding)
+    let big_b64_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_MACAROON_B64_BYTES + 1)
+    for _ in 0..(MAX_MACAROON_B64_BYTES + 1) {
+        big_b64_buf.push_byte('!')
+    }
+    assert (try decode_macaroon_base64(big_b64_buf.to_str() ?? "")) == .Err(Error.MacaroonTooLarge)
+    // Non-canonical trailing pad bits in Base64 rejected (valid macaroon whose final '=' group has dirty pad bits)
+    let m_pad: Macaroon = mint_macaroon(root_key, "", "a")
+    let b64_pad: str = encode_macaroon_base64(m_pad)?
+    assert decode_macaroon_base64(b64_pad)? == m_pad
+    // Flip a padding-adjacent bit if b64_pad ends with '='
+    let bp: [u8] = b64_pad
+    if bp[bp.len() - 1] == '=' {
+        let dirty: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bp.len())
+        let flip_at: u64 = if bp[bp.len() - 2] == '=' { bp.len() - 3 } else { bp.len() - 2 }
+        for i in 0..bp.len() {
+            if i == flip_at {
+                // Replace canonical char with a neighbor that decodes to the same byte but non-zero unused bits
+                dirty.push_byte(if bp[i] == 'A' { 'B' } else { 'B' })
+            } else {
+                dirty.push_byte(bp[i])
+            }
+        }
+        let dirty_s: str = dirty.to_str() ?? ""
+        if dirty_s != b64_pad {
+            assert (try decode_macaroon_base64(dirty_s)).is_err()
+        }
+    }
+}
+
+// =============================================================================
+// 2. BOLT-11 Invoice Header/Amount Parser & Preimage Verification
+// =============================================================================
+
+test "bolt11 parses all 4 networks, uppercase invoices, all multipliers, and exact msats" {
+    // All 4 networks (prefix disambiguation: lnbcrt vs lnbc, lntbs vs lntb!)
+    let inv_main: Bolt11Info = parse_bolt11_prefix(make_bolt11("lnbc2500u", MIN_BOLT11_DATA_LEN))?
+    assert inv_main.network == LightningNetwork.Mainnet
+    assert inv_main.amount_msats == .Some(250_000_000)
+    assert inv_main.hrp == "lnbc2500u"
+    assert inv_main.data_len == MIN_BOLT11_DATA_LEN
+
+    let inv_test: Bolt11Info = parse_bolt11_prefix(make_bolt11("lntb20m", 140))?
+    assert inv_test.network == LightningNetwork.Testnet
+    assert inv_test.amount_msats == .Some(2_000_000_000)
+    assert inv_test.data_len == 140
+
+    let inv_reg: Bolt11Info = parse_bolt11_prefix(make_bolt11("lnbcrt10n", 120))?
+    assert inv_reg.network == LightningNetwork.Regtest
+    assert inv_reg.amount_msats == .Some(1_000)
+
+    let inv_sig: Bolt11Info = parse_bolt11_prefix(make_bolt11("lntbs10p", 120))?
+    assert inv_sig.network == LightningNetwork.Signet
+    assert inv_sig.amount_msats == .Some(1)
+
+    // Bare BTC (no multiplier) and amountless invoice
+    let inv_btc: Bolt11Info = parse_bolt11_prefix(make_bolt11("lnbc2", 120))?
+    assert inv_btc.amount_msats == .Some(200_000_000_000)
+
+    // HRP containing digit '1' in amount (final '1' is separator!)
+    let inv_1btc: Bolt11Info = parse_bolt11_prefix(make_bolt11("lnbc1", 120))?
+    assert inv_1btc.amount_msats == .Some(100_000_000_000)
+
+    let inv_none: Bolt11Info = parse_bolt11_prefix(make_bolt11("lnbc", 120))?
+    assert inv_none.network == LightningNetwork.Mainnet
+    assert inv_none.amount_msats == .None
+
+    // All-uppercase invoice is valid per BIP-173 and normalizes hrp to lowercase
+    let upper_data: str = "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN5"
+    let inv_upper: Bolt11Info = parse_bolt11_prefix("LNBC100U1${upper_data}")?
+    assert inv_upper.network == LightningNetwork.Mainnet
+    assert inv_upper.amount_msats == .Some(10_000_000)
+    assert inv_upper.hrp == "lnbc100u"
+
+    // Exact MAX_BOLT11_BYTES (8192) invoice passes!
+    let exact_max_inv: str = make_bolt11("lnbc10u", MAX_BOLT11_BYTES - 8)
+    assert exact_max_inv.len() == MAX_BOLT11_BYTES
+    let inv_max_info: Bolt11Info = parse_bolt11_prefix(exact_max_inv)?
+    assert inv_max_info.amount_msats == .Some(1_000_000)
+
+    // Exact ceil(msats / 1000) conversion without overflow
+    assert msats_to_sats_ceil(0) == 0
+    assert msats_to_sats_ceil(1) == 1
+    assert msats_to_sats_ceil(999) == 1
+    assert msats_to_sats_ceil(1000) == 1
+    assert msats_to_sats_ceil(1001) == 2
+    assert msats_to_sats_ceil(std.u64.MAX) == (std.u64.MAX / 1000) + 1
+}
+
+test "bolt11 rejects sub-msat rounding, overflow, invalid chars, mixed case, short length, and bad prefixes" {
+    let ok_data: str = make_bech32_data(MIN_BOLT11_DATA_LEN)
+    let upper_116: str = "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN"
+    let bad_invoices: [str; 29] = [
+        "",
+        "lnbc1",                                          // too short
+        make_bolt11("lnbc100u", MIN_BOLT11_DATA_LEN - 1), // 116 data chars < 117
+        "lnbc200u${ok_data}",                             // missing separator '1'
+        "ln1${ok_data}",                                  // HRP < 4 chars
+        "lnxx100u1${ok_data}",                            // unknown network
+        "Lnbc100u1${ok_data}",                            // mixed case
+        "lnbc100u1A${make_bech32_data(116)}",             // mixed case exact 'A' boundary
+        "lnbc100u1Z${make_bech32_data(116)}",             // mixed case exact 'Z' boundary
+        "LNBC100U1a${upper_116}",                         // mixed case exact 'a' boundary
+        "LNBC100U1z${upper_116}",                         // mixed case exact 'z' boundary
+        "lnbc1p1${ok_data}",                              // sub-msat (0.1 msat)
+        "lnbc15p1${ok_data}",                             // sub-msat (1.5 msat)
+        "lnbc0u1${ok_data}",                              // leading zero / zero amount
+        "lnbc01u1${ok_data}",                             // leading zero
+        "lnbcm1${ok_data}",                               // bare multiplier, no digits
+        "lnbc10k1${ok_data}",                             // invalid multiplier
+        "lnbc1a0u1${ok_data}",                            // non-digit in amount
+        "lnbc9999999991${ok_data}",                       // BTC * 10^11 overflow
+        "lnbc999999999999m1${ok_data}",                   // mBTC * 10^8 overflow
+        "lnbc999999999999999u1${ok_data}",                // uBTC * 10^5 overflow
+        "lnbc999999999999999999n1${ok_data}",             // nBTC * 10^2 overflow
+        "lnbc99999999999999999999999p1${ok_data}",        // digit u64 overflow
+        "lnbc10u1b${make_bech32_data(116)}",              // 'b' forbidden in Bech32 data
+        "lnbc10u1i${make_bech32_data(116)}",              // 'i' forbidden in Bech32 data
+        "lnbc10u1o${make_bech32_data(116)}",              // 'o' forbidden in Bech32 data
+        "lnbc10u1!${make_bech32_data(116)}",              // non-alnum in Bech32 data
+        "lnbc10u1 ${make_bech32_data(116)}",              // space (0x20 < 0x21)
+        "lnbc10u1~${make_bech32_data(116)}",              // tilde forbidden in Bech32 data
+    ]
+    for i in 0..29 {
+        assert (try parse_bolt11_prefix(bad_invoices[i])) == .Err(Error.InvalidBolt11)
+    }
+
+    // Oversized invoice (> MAX_BOLT11_BYTES) rejected.
+    let huge_inv: str = make_bolt11("lnbc10u", MAX_BOLT11_BYTES)
+    assert (try parse_bolt11_prefix(huge_inv)) == .Err(Error.InvalidBolt11)
+
+    // Preimage SHA-256 constant-time verification
+    let pre: [u8; 32] = make_test_preimage(0x5Au8)
+    let h: [u8; 32] = std.crypto.sha256(pre)
+    assert verify_preimage(pre, h)
+    let bad_pre: [u8; 32] = pre
+    bad_pre[0] = bad_pre[0] ^ 0x80u8
+    assert !verify_preimage(bad_pre, h)
+    let bad_h: [u8; 32] = h
+    bad_h[31] = bad_h[31] ^ 0x01u8
+    assert !verify_preimage(pre, bad_h)
+}
+
+// =============================================================================
+// 3. L402 / LSAT Headers, Identifiers, Paywall Verifier, and Spend-Capped Client
+// =============================================================================
+
+test "WWW-Authenticate and Authorization positive and negative header parsing" {
+    let inv: str = make_bolt11("lnbc10u", MIN_BOLT11_DATA_LEN)
+    let ch: L402Challenge = L402Challenge { macaroon_b64: "AgIDYWJjAA==", invoice: inv.clone() }
+    let hdr: str = format_www_authenticate(ch)?
+    assert hdr == "L402 macaroon=\"AgIDYWJjAA==\", invoice=\"${inv}\""
+    assert parse_www_authenticate(hdr)? == ch
+
+    // Reversed parameter order, legacy LSAT scheme, and tab/space horizontal whitespace
+    let rev: str = "  LSAT\tinvoice=\"${inv}\" ,  macaroon=\"AgIDYWJjAA==\"  "
+    assert parse_www_authenticate(rev)? == ch
+    assert parse_www_authenticate("l402 MACAROON=\"AgIDYWJjAA==\", INVOICE=\"${inv}\"")? == ch
+
+    // Exact visible-ASCII boundary chars '!' (0x21) and '~' (0x7E) allowed in quoted values & auth macaroon
+    let bound_ch: L402Challenge = L402Challenge { macaroon_b64: "!mac~", invoice: "!inv~" }
+    let bound_www: str = format_www_authenticate(bound_ch)?
+    assert parse_www_authenticate(bound_www)? == bound_ch
+
+    // Negative WWW-Authenticate cases (duplicates, missing, unknown, unquoted, syntax errors, CRLF, DEL)
+    let del_str: str = std.text.from_utf8_slice([0x7Fu8])?
+    let bad_www: [str; 23] = [
+        "",
+        "L402",
+        "L402 ",
+        "XXXX macaroon=\"abc\", invoice=\"${inv}\"",
+        "L402xmacaroon=\"abc\", invoice=\"${inv}\"",
+        "L402 macaroon=\"abc\"",
+        "L402 invoice=\"${inv}\"",
+        "L402 macaroon=\"abc\", macaroon=\"def\", invoice=\"${inv}\"",
+        "L402 macaroon=\"abc\", invoice=\"${inv}\", invoice=\"${inv}\"",
+        "L402 macaroon=\"abc\", invoice=\"${inv}\", extra=\"1\"",
+        "L402 macaroon=\"\", invoice=\"${inv}\"",
+        "L402 =\"abc\", invoice=\"${inv}\"",
+        "L402 macaroon=\"",
+        "L402 macaroon=abc, invoice=\"${inv}\"",
+        "L402 macaroon=xabc\", invoice=\"${inv}\"",
+        "L402 macaroon=\"abc, invoice=\"${inv}\"",
+        "L402 macaroon=\"abc\";invoice=\"${inv}\"",
+        "L402 macaroon=\"abc\", invoice=\"${inv}\",",
+        "L402 123=\"abc\", invoice=\"${inv}\"",
+        "L402 macaroon=\"ab\\c\", invoice=\"${inv}\"",
+        "L402 macaroon=\"a b\", invoice=\"${inv}\"",
+        "L402 macaroon=\"a${del_str}b\", invoice=\"${inv}\"",
+        "L402 macaroon=\"abc\", invoice=\"${inv}\"\r\nX-Bad: 1",
+    ]
+    for i in 0..23 {
+        assert (try parse_www_authenticate(bad_www[i])) == .Err(Error.InvalidHeader)
+    }
+    assert (try format_www_authenticate(L402Challenge { macaroon_b64: "", invoice: inv.clone() })) == .Err(Error.InvalidHeader)
+    assert (try format_www_authenticate(L402Challenge { macaroon_b64: "ab\"cd", invoice: inv.clone() })) == .Err(Error.InvalidHeader)
+    assert (try format_www_authenticate(L402Challenge { macaroon_b64: "ab cd", invoice: inv.clone() })) == .Err(Error.InvalidHeader)
+    assert (try format_www_authenticate(L402Challenge { macaroon_b64: "ab${del_str}cd", invoice: inv.clone() })) == .Err(Error.InvalidHeader)
+    assert (try format_www_authenticate(L402Challenge { macaroon_b64: "abcd", invoice: "lnbc,bad" })) == .Err(Error.InvalidHeader)
+
+    // Authorization roundtrip + legacy LSAT + uppercase hex preimage + '!'/'~' boundary chars
+    let pre: [u8; 32] = make_test_preimage(0x77u8)
+    let tok: L402Token = L402Token { macaroon_b64: "!AgIDYWJjAA==~", preimage: pre }
+    let auth_hdr: str = format_authorization(tok)?
+    assert parse_authorization(auth_hdr)? == tok
+    let upper_pre: str = std.enc.hex_str(pre)
+    assert parse_authorization("  LSAT\t!AgIDYWJjAA==~:${upper_pre}  ")? == tok
+
+    // Negative Authorization cases
+    let bad_auth: [str; 13] = [
+        "",
+        "L402   ",
+        "XXXX AgIDYWJjAA==:${upper_pre}",
+        "L402xAgIDYWJjAA==:${upper_pre}",
+        "L402 AgIDYWJjAA==",                                    // 0 colons
+        "L402 :${upper_pre}",                                   // empty macaroon
+        "L402 a:b:${upper_pre}",                                // 2 colons
+        "L402 AgIDYWJjAA==:${upper_pre[0..62]}",                // 62 hex chars
+        "L402 AgIDYWJjAA==:${upper_pre}00",                     // 66 hex chars
+        "L402 AgIDYWJjAA==:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "L402 AgID YWJjAA==:${upper_pre}",                      // space inside credential
+        "L402 AgID${del_str}YWJjAA==:${upper_pre}",             // DEL (0x7F) inside credential
+        "L402 AgIDYWJjAA==:${upper_pre}\n",                     // newline injection
+    ]
+    for i in 0..13 {
+        assert (try parse_authorization(bad_auth[i])) == .Err(Error.InvalidHeader)
+    }
+    assert (try format_authorization(L402Token { macaroon_b64: "", preimage: pre })) == .Err(Error.InvalidHeader)
+    assert (try format_authorization(L402Token { macaroon_b64: "bad:mac", preimage: pre })) == .Err(Error.InvalidHeader)
+    assert (try format_authorization(L402Token { macaroon_b64: "bad mac", preimage: pre })) == .Err(Error.InvalidHeader)
+    assert (try format_authorization(L402Token { macaroon_b64: "bad${del_str}mac", preimage: pre })) == .Err(Error.InvalidHeader)
+}
+
+test "HttpRequest/HttpResponse header_value ASCII boundaries and L402 v0 identifier codec" {
+    let req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: "https://api.example.com/v1/quote",
+        headers: [
+            HttpHeader { name: "X-AZ-Key", value: "v1" },
+            HttpHeader { name: "X-@-[", value: "sym" },
+        ],
+    }
+    assert req.header_value("x-az-key") == .Some("v1")
+    assert req.header_value("x-az-ke") == .None
+    assert req.header_value("x-az-kez") == .None
+    assert req.header_value("x-`-{") == .None
+    assert req.header_value("x-@-[") == .Some("sym")
+
+    let resp: HttpResponse = HttpResponse {
+        status: 200u16,
+        headers: [HttpHeader { name: "WWW-Authenticate", value: "val" }],
+    }
+    assert resp.header_value("www-authenticate") == .Some("val")
+    assert resp.header_value("missing") == .None
+
+    let pay_hash: [u8; 32] = make_test_key(0x10u8)
+    let token_id: [u8; 32] = make_test_key(0x50u8)
+    let enc: Vec<u8> = encode_l402_identifier(pay_hash, token_id)
+    assert enc.len() == L402_IDENTIFIER_V0_LEN
+    let dec: L402Identifier = decode_l402_identifier(enc)?
+    assert dec.version == 0u16 && dec.payment_hash == pay_hash && dec.token_id == token_id
+    assert extract_l402_payment_hash(enc) == .Some(pay_hash)
+
+    // Wrong length & non-zero version bytes fail
+    assert (try decode_l402_identifier(enc.slice(0, 65))) == .Err(Error.InvalidMacaroonEncoding)
+    let bad_v0: Vec<u8> = enc.clone()
+    bad_v0[0] = 1u8
+    assert (try decode_l402_identifier(bad_v0)) == .Err(Error.InvalidMacaroonEncoding)
+    let bad_v1: Vec<u8> = enc.clone()
+    bad_v1[1] = 1u8
+    assert extract_l402_payment_hash(bad_v1) == .None
+}
+
+test "verify_l402_request and serve_l402_paywall verify macaroon, caveats, and SHA-256 preimage binding" {
+    let root_key: [u8; 32] = make_test_key(0x61u8)
+    let preimage: [u8; 32] = make_test_preimage(0x91u8)
+    let pay_hash: [u8; 32] = std.crypto.sha256(preimage)
+    let mac_b64: str = make_valid_macaroon_b64(root_key, preimage)?
+    let auth_hdr: str = format_authorization(L402Token { macaroon_b64: mac_b64.clone(), preimage })?
+
+    let ctx: VerifyContext = VerifyContext {
+        now_unix: 1_750_000_000,
+        service: "quotes",
+        path: "/v1/btc",
+        invoice_sats: 250,
+    }
+    let verified: VerifiedL402 = verify_l402_request(auth_hdr, root_key, extract_l402_payment_hash, ctx)?
+    assert verified.payment_hash == pay_hash && verified.preimage == preimage
+
+    // Wrong preimage fails PaymentHashMismatch!
+    let wrong_pre: [u8; 32] = make_test_preimage(0x92u8)
+    let bad_pre_hdr: str = format_authorization(L402Token { macaroon_b64: mac_b64.clone(), preimage: wrong_pre })?
+    assert (try verify_l402_request(bad_pre_hdr, root_key, extract_l402_payment_hash, ctx)) == .Err(Error.PaymentHashMismatch)
+
+    // Unsatisfied caveat fails UnsatisfiedCaveat!
+    let expired_ctx: VerifyContext = VerifyContext { now_unix: 1_800_000_000, ..ctx.clone() }
+    assert (try verify_l402_request(auth_hdr, root_key, extract_l402_payment_hash, expired_ctx)) == .Err(Error.UnsatisfiedCaveat)
+
+    // Extractor returning None fails InvalidMacaroonEncoding!
+    assert (try verify_l402_request(auth_hdr, root_key, { _ => .None }, ctx)) == .Err(Error.InvalidMacaroonEncoding)
+
+    // serve_l402_paywall: missing auth -> 402, invalid auth -> 402, valid auth -> 200
+    let inv: str = make_bolt11("lnbc2500n", MIN_BOLT11_DATA_LEN)
+    let ch: L402Challenge = L402Challenge { macaroon_b64: mac_b64.clone(), invoice: inv }
+
+    let unauth_req: HttpRequest = HttpRequest { method: "GET", url: "https://api.example.com/v1/btc", headers: [] }
+    let r402: HttpResponse = serve_l402_paywall(unauth_req, ch, root_key, extract_l402_payment_hash, ctx) { _ =>
+        HttpResponse { status: 200u16, headers: [], body: "paid" }
+    }?
+    assert r402.status == 402u16 && r402.header_value(HEADER_WWW_AUTHENTICATE).is_some()
+
+    let bad_req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: "https://api.example.com/v1/btc",
+        headers: [HttpHeader { name: HEADER_AUTHORIZATION, value: bad_pre_hdr }],
+    }
+    let r402_bad: HttpResponse = serve_l402_paywall(bad_req, ch, root_key, extract_l402_payment_hash, ctx) { _ =>
+        HttpResponse { status: 200u16, headers: [], body: "paid" }
+    }?
+    assert r402_bad.status == 402u16
+
+    let ok_req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: "https://api.example.com/v1/btc",
+        headers: [HttpHeader { name: HEADER_AUTHORIZATION, value: auth_hdr }],
+    }
+    let r200: HttpResponse = serve_l402_paywall(ok_req, ch, root_key, extract_l402_payment_hash, ctx) { v =>
+        assert v.payment_hash == pay_hash
+        HttpResponse { status: 200u16, headers: [], body: "paid-ok" }
+    }?
+    assert r200.status == 200u16 && r200.body == "paid-ok"
+}
+
+// Test-only mock layers for fetch_with_l402 / fetch_request_with_l402
+
+priv layer FailingPayer: LightningPayer {
+    fn pay_invoice(_invoice: str, _max_sats: u64) -> [u8; 32] fails { Error } {
+        fail Error.PaymentFailed
+    }
+}
+
+priv layer PanicIfPaidPayer: LightningPayer {
+    fn pay_invoice(_invoice: str, _max_sats: u64) -> [u8; 32] fails { Error } {
+        assert false // MUST NEVER BE CALLED when spend cap, network, or challenge validation fails!
+        [0u8; 32]
+    }
+}
+
+priv layer FixedPreimagePayer(preimage: [u8; 32]): LightningPayer {
+    fn pay_invoice(_invoice: str, _max_sats: u64) -> [u8; 32] fails { Error } {
+        preimage
+    }
+}
+
+priv layer MockDirect200Transport: L402Transport {
+    fn send(_req: HttpRequest) -> HttpResponse fails { Error } {
+        HttpResponse { status: 200u16, headers: [], body: "free" }
+    }
+}
+
+priv layer MockPaywalledTransport(
+    root_key: [u8; 32],
+    mac_b64: str,
+    invoice: str,
+): L402Transport {
+    fn send(req: HttpRequest) -> HttpResponse fails { Error } {
+        let ch: L402Challenge = L402Challenge {
+            macaroon_b64: mac_b64.clone(),
+            invoice: invoice.clone(),
+        }
+        let ctx: VerifyContext = VerifyContext {
+            now_unix: 1_750_000_000,
+            service: "quotes",
+            path: "/v1/btc",
+            invoice_sats: 100,
+        }
+        serve_l402_paywall(req, ch, root_key, extract_l402_payment_hash, ctx) { _ =>
+            let trace: str = req.header_value("x-trace") ?? ""
+            HttpResponse { status: 200u16, headers: [], body: "secret:${trace}" }
+        }?
+    }
+}
+
+priv layer MockRaw402Transport(www_auth: Option<str>): L402Transport {
+    fn send(_req: HttpRequest) -> HttpResponse fails { Error } {
+        let hdrs: Vec<HttpHeader> = []
+        if www_auth is .Some(v) {
+            hdrs.push(HttpHeader { name: HEADER_WWW_AUTHENTICATE, value: v.clone() })
+        }
+        HttpResponse { status: 402u16, headers: hdrs, body: "pay" }
+    }
+}
+
+test "fetch_with_l402 enforces hard max_sats cap, network pinning, and pre-payment validation without calling payer" {
+    let root_key: [u8; 32] = make_test_key(0x71u8)
+    let preimage: [u8; 32] = make_test_preimage(0x81u8)
+    let mac_b64: str = make_valid_macaroon_b64(root_key, preimage)?
+
+    // 1. Direct 200 pass-through never calls LightningPayer.
+    provide { MockDirect200Transport, PanicIfPaidPayer } {
+        let out: L402FetchOutcome = fetch_with_l402("https://api.example.com/v1/free", 100, LightningNetwork.Mainnet)?
+        assert out.response.status == 200u16 && !out.paid && out.amount_msats.is_none() && out.preimage.is_none()
+    }
+
+    // 2. Exact cap boundary: 1u = 100_000 msats = 100 sats with max_sats = 100 succeeds!
+    let inv_100sat: str = make_bolt11("lnbc1u", MIN_BOLT11_DATA_LEN)
+    provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_100sat.clone()), FixedPreimagePayer(preimage) } {
+        let req: HttpRequest = HttpRequest {
+            method: "GET",
+            url: "https://api.example.com/v1/btc",
+            headers: [
+                HttpHeader { name: "X-Trace", value: "t42" },
+                HttpHeader { name: "Authorization", value: "L402 stale:00" },
+            ],
+        }
+        let out: L402FetchOutcome = fetch_request_with_l402(req, 100, LightningNetwork.Mainnet)?
+        assert out.response.status == 200u16 && out.response.body == "secret:t42"
+        assert out.paid && out.amount_msats == .Some(100_000) && out.preimage == .Some(preimage)
+    }
+
+    // 3. Over cap by 1 msat (100_001 msats = 1_000_010p -> ceil 101 sats > 100 max_sats) rejects WITHOUT calling payer!
+    let inv_over_1msat: str = make_bolt11("lnbc1000010p", MIN_BOLT11_DATA_LEN)
+    provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_over_1msat), PanicIfPaidPayer } {
+        let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
+        assert res == .Err(Error.SpendLimitExceeded)
+    }
+
+    // 4. Network mismatch (server returns Mainnet invoice when client pinned Signet) rejects WITHOUT calling payer!
+    provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_100sat.clone()), PanicIfPaidPayer } {
+        let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Signet)
+        assert res == .Err(Error.NetworkMismatch)
+    }
+
+    // 5. Amountless invoice rejects fail-closed WITHOUT calling payer!
+    let inv_no_amt: str = make_bolt11("lnbc", MIN_BOLT11_DATA_LEN)
+    provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_no_amt), PanicIfPaidPayer } {
+        let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
+        assert res == .Err(Error.InvalidBolt11)
+    }
+
+    // 6. Corrupt macaroon in WWW-Authenticate rejects WITHOUT calling payer!
+    let bad_mac_www: str = "L402 macaroon=\"AAAA\", invoice=\"${inv_100sat}\""
+    provide { MockRaw402Transport(.Some(bad_mac_www)), PanicIfPaidPayer } {
+        let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
+        assert res == .Err(Error.InvalidMacaroonEncoding)
+    }
+
+    // 7. Missing WWW-Authenticate header fails InvalidHeader WITHOUT calling payer!
+    provide { MockRaw402Transport(.None), PanicIfPaidPayer } {
+        let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
+        assert res == .Err(Error.InvalidHeader)
+    }
+
+    // 8. Payer failure propagates Error.PaymentFailed!
+    provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_100sat), FailingPayer } {
+        let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
+        assert res == .Err(Error.PaymentFailed)
+    }
+}
+
+// =============================================================================
+// 4. Seeded Fuzz Test (Macaroon, BOLT-11, L402 Headers & Arbitrary Byte Streams)
+// =============================================================================
+
+test "seeded fuzz: macaroon, bolt11, and L402 codecs roundtrip and never trap on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let root_key: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        root_key[i] = t.pick(256).to_u8()
+    }
+    let preimage: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        preimage[i] = t.pick(256).to_u8()
+    }
+    let pay_hash: [u8; 32] = std.crypto.sha256(preimage)
+    let token_id: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        token_id[i] = t.pick(256).to_u8()
+    }
+
+    // 1. Structured macaroon + L402 request roundtrip & tamper invariant
+    let id: Vec<u8> = encode_l402_identifier(pay_hash, token_id)
+    let mac: Macaroon = mint_macaroon(root_key, "fuzz.blood.dev", id)
+    let now: u64 = 1_000_000 + t.pick(500_000)
+    let exp: u64 = now + 1 + t.pick(10_000)
+    let sats: u64 = t.pick(50_000)
+    let cap: u64 = sats + t.pick(10_000)
+    add_first_party_caveat(mut mac, "expires_at=${exp}")?
+    add_first_party_caveat(mut mac, "service=svc")?
+    add_first_party_caveat(mut mac, "path_prefix=/api/")?
+    add_first_party_caveat(mut mac, "max_sats=${cap}")?
+
+    let mac_b64: str = encode_macaroon_base64(mac)?
+    assert decode_macaroon_base64(mac_b64)? == mac
+
+    let auth: str = format_authorization(L402Token { macaroon_b64: mac_b64.clone(), preimage })?
+    let ctx: VerifyContext = VerifyContext { now_unix: now, service: "svc", path: "/api/item", invoice_sats: sats }
+    let verified: VerifiedL402 = verify_l402_request(auth, root_key, extract_l402_payment_hash, ctx)?
+    assert verified.payment_hash == pay_hash
+
+    // Single-bit preimage flip MUST fail PaymentHashMismatch
+    let flipped: [u8; 32] = preimage
+    let flip_idx: u64 = t.pick(32)
+    flipped[flip_idx] = flipped[flip_idx] ^ (1u8 << t.pick(8).to_u8())
+    let bad_auth: str = format_authorization(L402Token { macaroon_b64: mac_b64.clone(), preimage: flipped })?
+    assert (try verify_l402_request(bad_auth, root_key, extract_l402_payment_hash, ctx)) == .Err(Error.PaymentHashMismatch)
+
+    // 2. Structured BOLT-11 roundtrip across all 4 networks and multipliers
+    let nets: [str; 4] = ["lnbc", "lntb", "lnbcrt", "lntbs"]
+    let mults: [str; 4] = ["m", "u", "n", "p"]
+    let net_idx: u64 = t.pick(4)
+    let mult_idx: u64 = t.pick(4)
+    let base_amt: u64 = 1 + t.pick(10_000)
+    let amt_val: u64 = if mult_idx == 3 { base_amt * 10 } else { base_amt }
+    let inv: str = make_bolt11("${nets[net_idx]}${amt_val}${mults[mult_idx]}", MIN_BOLT11_DATA_LEN + t.pick(32))
+    let info: Bolt11Info = parse_bolt11_prefix(inv)?
+    assert info.amount_msats.is_some()
+    let ch_hdr: str = format_www_authenticate(L402Challenge { macaroon_b64: mac_b64, invoice: inv.clone() })?
+    let parsed_ch: L402Challenge = parse_www_authenticate(ch_hdr)?
+    assert parsed_ch.invoice == inv
+
+    // 3. Arbitrary bytes & ASCII fuzzing across all parsers (must NEVER trap!)
+    for _ in 0..16 {
+        let blen: u64 = t.pick(96)
+        let raw: Vec<u8> = Vec.with_capacity(blen)
+        let ascii_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen)
+        for _ in 0..blen {
+            let b: u8 = t.pick(256).to_u8()
+            raw.push(b)
+            ascii_buf.push_byte((b % 128u8))
+        }
+        let s: str = ascii_buf.to_str() ?? ""
+        let _ = try decode_macaroon_bytes(raw)
+        let _ = try decode_macaroon_base64(s)
+        let _ = try parse_bolt11_prefix(s)
+        let _ = try parse_www_authenticate(s)
+        let _ = try parse_authorization(s)
+        let _ = try verify_l402_request(s, root_key, extract_l402_payment_hash, ctx)
+    }
+}

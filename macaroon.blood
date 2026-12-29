@@ -1,0 +1,372 @@
+namespace blood_l402
+
+/// Maximum encoded binary macaroon size in bytes.
+pub const MAX_MACAROON_BYTES: u64 = 8192
+
+/// Maximum canonical padded Base64 size for `MAX_MACAROON_BYTES` (`ceil(8192 / 3) * 4`).
+pub const MAX_MACAROON_B64_BYTES: u64 = 10924
+
+/// Maximum number of first-party caveats permitted on a single macaroon.
+pub const MAX_CAVEATS: u64 = 32
+
+/// Macaroon binary format version byte (V2-style packet framing).
+pub const MACAROON_VERSION_V2: u8 = 2u8
+
+priv const PACKET_EOS: u8 = 0u8
+priv const PACKET_LOCATION: u8 = 1u8
+priv const PACKET_IDENTIFIER: u8 = 2u8
+priv const PACKET_SIGNATURE: u8 = 6u8
+priv const MACAROON_KEY_GEN: str = "macaroons-key-generator"
+
+/// Recoverable domain, wire-format, cryptographic, and spend-policy errors for `blood_l402`.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    MacaroonTooLarge
+    TooManyCaveats
+    InvalidMacaroonEncoding
+    InvalidSignature
+    UnsatisfiedCaveat
+    InvalidBolt11
+    InvalidHeader
+    PaymentHashMismatch
+    SpendLimitExceeded
+    NetworkMismatch
+    TransportFailed
+    PaymentFailed
+}
+
+/// Compact deterministic V2-style HMAC-SHA256 chained macaroon.
+@derive(Eq, Show)
+pub struct Macaroon {
+    pub location: str
+    pub identifier: Vec<u8>
+    pub caveats: Vec<str>
+    pub signature: [u8; 32]
+}
+
+/// Request verification context evaluated fail-closed against first-party caveats.
+@derive(Eq, Show)
+pub struct VerifyContext {
+    pub now_unix: u64
+    pub service: str = ""
+    pub path: str = ""
+    pub invoice_sats: u64 = 0
+}
+
+priv fn derive_root_key(root_key: [u8; 32]) -> [u8; 32] {
+    std.crypto.hmac_sha256(MACAROON_KEY_GEN, root_key)
+}
+
+/// Mints a new V2-style macaroon by deriving the domain-separated root key
+/// (`HMAC-SHA256("macaroons-key-generator", root_key)`) and computing
+/// `signature = HMAC-SHA256(derived_key, identifier)`.
+pub fn mint_macaroon(root_key: [u8; 32], location: str, identifier: [u8]) -> Macaroon {
+    let derived: [u8; 32] = derive_root_key(root_key)
+    let sig: [u8; 32] = std.crypto.hmac_sha256(derived, identifier)
+    let id_vec: Vec<u8> = Vec.with_capacity(identifier.len())
+    for i in 0..identifier.len() {
+        id_vec.push(identifier[i])
+    }
+    Macaroon {
+        location: location.clone(),
+        identifier: id_vec,
+        caveats: [],
+        signature: sig,
+    }
+}
+
+/// Attenuates `mac` with a first-party caveat by chaining `sig = HMAC-SHA256(sig, caveat)`.
+/// Rejects adding more than `MAX_CAVEATS` caveats.
+pub fn add_first_party_caveat(mut mac: Macaroon, caveat: str) fails { Error } {
+    if mac.caveats.len() >= MAX_CAVEATS {
+        fail Error.TooManyCaveats
+    }
+    mac.signature = std.crypto.hmac_sha256(mac.signature, caveat)
+    mac.caveats.push(caveat.clone())
+}
+
+/// Parses a strict canonical unsigned 64-bit decimal integer (`^(0|[1-9][0-9]*)$`).
+priv fn parse_canonical_u64(s: str) -> u64 fails { Error } {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0 || (n > 1 && b[0] == '0') {
+        fail Error.UnsatisfiedCaveat
+    }
+    let v: u64 = 0
+    for i in 0..n {
+        let ch: u8 = b[i]
+        if ch < '0' || ch > '9' {
+            fail Error.UnsatisfiedCaveat
+        }
+        let v10: u64 = v.checked_mul(10) catch { _ => fail Error.UnsatisfiedCaveat }
+        v = v10.checked_add((ch - '0').to_u64()) catch { _ => fail Error.UnsatisfiedCaveat }
+    }
+    v
+}
+
+priv fn evaluate_caveat(caveat: str, ctx: VerifyContext) fails { Error } {
+    let b: [u8] = caveat
+    let n: u64 = b.len()
+    let eq_idx: u64 = n
+    for i in 0..n {
+        if b[i] == '=' {
+            eq_idx = i
+            break
+        }
+    }
+    if eq_idx == 0 || eq_idx + 1 >= n {
+        fail Error.UnsatisfiedCaveat
+    }
+    let key: str = caveat[0..eq_idx].clone()
+    let val: str = caveat[(eq_idx + 1)..n].clone()
+
+    if key == "expires_at" {
+        let exp: u64 = parse_canonical_u64(val)?
+        if ctx.now_unix >= exp {
+            fail Error.UnsatisfiedCaveat
+        }
+        return
+    }
+    if key == "service" {
+        if ctx.service != val {
+            fail Error.UnsatisfiedCaveat
+        }
+        return
+    }
+    if key == "path_prefix" {
+        if !ctx.path.starts_with(val) {
+            fail Error.UnsatisfiedCaveat
+        }
+        return
+    }
+    if key == "max_sats" {
+        let cap: u64 = parse_canonical_u64(val)?
+        if ctx.invoice_sats > cap {
+            fail Error.UnsatisfiedCaveat
+        }
+        return
+    }
+    fail Error.UnsatisfiedCaveat
+}
+
+/// Verifies a macaroon's full HMAC-SHA256 signature chain using constant-time byte equality,
+/// then evaluates every first-party caveat fail-closed against `ctx`.
+///
+/// Supported first-party caveats:
+/// - `expires_at=<u64>`: requires `ctx.now_unix < expires_at`
+/// - `service=<name>`: requires `ctx.service == name`
+/// - `path_prefix=<prefix>`: requires `ctx.path.starts_with(prefix)`
+/// - `max_sats=<u64>`: requires `ctx.invoice_sats <= max_sats`
+///
+/// Any unknown or malformed caveat fails closed with `Error.UnsatisfiedCaveat`.
+pub fn verify_macaroon(mac: Macaroon, root_key: [u8; 32], ctx: VerifyContext) fails { Error } {
+    if mac.caveats.len() > MAX_CAVEATS {
+        fail Error.TooManyCaveats
+    }
+    let derived: [u8; 32] = derive_root_key(root_key)
+    let sig: [u8; 32] = std.crypto.hmac_sha256(derived, mac.identifier)
+    for i in 0..mac.caveats.len() {
+        sig = std.crypto.hmac_sha256(sig, mac.caveats[i])
+    }
+    if !std.crypto.ct_eq(sig, mac.signature) {
+        fail Error.InvalidSignature
+    }
+    for i in 0..mac.caveats.len() {
+        evaluate_caveat(mac.caveats[i], ctx)?
+    }
+}
+
+priv fn packet_encoded_len(plen: u64) -> u64 {
+    let varint_len: u64 = if plen < 128 { 1 } else { 2 }
+    1 + varint_len + plen
+}
+
+priv fn push_varint(mut out: std.bytes.Bytes, v: u64) {
+    if v < 128 {
+        out.push_byte(v.to_u8())
+    } else {
+        let lo: u8 = (v % 128).to_u8() + 128u8
+        let hi: u8 = (v / 128).to_u8()
+        out.push_byte(lo)
+        out.push_byte(hi)
+    }
+}
+
+priv fn push_packet(mut out: std.bytes.Bytes, tag: u8, payload: [u8]) {
+    out.push_byte(tag)
+    push_varint(mut out, payload.len())
+    out.push_bytes(payload)
+}
+
+/// Encodes a macaroon into compact deterministic V2-style binary framing.
+pub fn encode_macaroon_bytes(mac: Macaroon) -> Vec<u8> fails { Error } {
+    if mac.caveats.len() > MAX_CAVEATS {
+        fail Error.TooManyCaveats
+    }
+    // Precompute exact encoded length before allocating or writing varints.
+    let total: u64 = 1 + packet_encoded_len(mac.identifier.len()) + 1 + 1 + 34
+    if !mac.location.is_empty() {
+        total += packet_encoded_len(mac.location.len())
+    }
+    for i in 0..mac.caveats.len() {
+        total += packet_encoded_len(mac.caveats[i].len()) + 1
+    }
+    if total > MAX_MACAROON_BYTES {
+        fail Error.MacaroonTooLarge
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_byte(MACAROON_VERSION_V2)
+    if !mac.location.is_empty() {
+        push_packet(mut out, PACKET_LOCATION, mac.location)
+    }
+    push_packet(mut out, PACKET_IDENTIFIER, mac.identifier)
+    out.push_byte(PACKET_EOS)
+    for i in 0..mac.caveats.len() {
+        push_packet(mut out, PACKET_IDENTIFIER, mac.caveats[i])
+        out.push_byte(PACKET_EOS)
+    }
+    out.push_byte(PACKET_EOS)
+    push_packet(mut out, PACKET_SIGNATURE, mac.signature)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_varint(raw: [u8], mut pos: u64) -> u64 fails { Error } {
+    if pos >= raw.len() {
+        fail Error.InvalidMacaroonEncoding
+    }
+    let b0: u8 = raw[pos]
+    pos += 1
+    if b0 < 128u8 {
+        return b0.to_u64()
+    }
+    if pos >= raw.len() {
+        fail Error.InvalidMacaroonEncoding
+    }
+    let b1: u8 = raw[pos]
+    pos += 1
+    // Reject non-canonical overlong varint (b1 == 0) and values >= 16384 (b1 >= 128).
+    if b1 == 0u8 || b1 >= 128u8 {
+        fail Error.InvalidMacaroonEncoding
+    }
+    let val: u64 = (b0 - 128u8).to_u64() + b1.to_u64() * 128
+    if val > MAX_MACAROON_BYTES {
+        fail Error.MacaroonTooLarge
+    }
+    val
+}
+
+priv fn read_payload_bounds(raw: [u8], mut pos: u64) -> (u64, u64) fails { Error } {
+    let plen: u64 = read_varint(raw, mut pos)?
+    if plen > raw.len() - pos {
+        fail Error.InvalidMacaroonEncoding
+    }
+    let start: u64 = pos
+    pos += plen
+    (start, pos)
+}
+
+/// Decodes a compact V2-style binary macaroon with strict size, framing, UTF-8, and caveat bounds.
+pub fn decode_macaroon_bytes(raw: [u8]) -> Macaroon fails { Error } {
+    let n: u64 = raw.len()
+    if n > MAX_MACAROON_BYTES {
+        fail Error.MacaroonTooLarge
+    }
+    if n == 0 || raw[0] != MACAROON_VERSION_V2 {
+        fail Error.InvalidMacaroonEncoding
+    }
+    let pos: u64 = 1
+
+    // Optional location packet (must be non-empty when present for canonical framing).
+    let location: str = ""
+    if pos < n && raw[pos] == PACKET_LOCATION {
+        pos += 1
+        let (lo, hi): (u64, u64) = read_payload_bounds(raw, mut pos)?
+        if hi == lo {
+            fail Error.InvalidMacaroonEncoding
+        }
+        location = std.text.from_utf8_slice(raw[lo..hi]) catch {
+            _ => fail Error.InvalidMacaroonEncoding
+        }
+    }
+
+    // Required identifier packet.
+    if pos >= n || raw[pos] != PACKET_IDENTIFIER {
+        fail Error.InvalidMacaroonEncoding
+    }
+    pos += 1
+    let (id_lo, id_hi): (u64, u64) = read_payload_bounds(raw, mut pos)?
+    let identifier: Vec<u8> = Vec.with_capacity(id_hi - id_lo)
+    for i in id_lo..id_hi {
+        identifier.push(raw[i])
+    }
+
+    // Required header EOS.
+    if pos >= n || raw[pos] != PACKET_EOS {
+        fail Error.InvalidMacaroonEncoding
+    }
+    pos += 1
+
+    // Zero or more first-party caveat sections terminated by EOS.
+    let caveats: Vec<str> = []
+    while pos < n && raw[pos] != PACKET_EOS {
+        if caveats.len() >= MAX_CAVEATS {
+            fail Error.TooManyCaveats
+        }
+        if raw[pos] != PACKET_IDENTIFIER {
+            fail Error.InvalidMacaroonEncoding
+        }
+        pos += 1
+        let (c_lo, c_hi): (u64, u64) = read_payload_bounds(raw, mut pos)?
+        let cav_str: str = std.text.from_utf8_slice(raw[c_lo..c_hi]) catch {
+            _ => fail Error.InvalidMacaroonEncoding
+        }
+        if pos >= n || raw[pos] != PACKET_EOS {
+            fail Error.InvalidMacaroonEncoding
+        }
+        pos += 1
+        caveats.push(cav_str)
+    }
+    if pos >= n {
+        fail Error.InvalidMacaroonEncoding
+    }
+    pos += 1
+
+    // Required 32-byte signature packet at exact EOF.
+    if pos >= n || raw[pos] != PACKET_SIGNATURE {
+        fail Error.InvalidMacaroonEncoding
+    }
+    pos += 1
+    let (s_lo, s_hi): (u64, u64) = read_payload_bounds(raw, mut pos)?
+    if s_hi - s_lo != 32 || pos != n {
+        fail Error.InvalidMacaroonEncoding
+    }
+    let signature: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        signature[i] = raw[s_lo + i]
+    }
+
+    Macaroon {
+        location,
+        identifier,
+        caveats,
+        signature,
+    }
+}
+
+/// Encodes a macaroon to canonical RFC 4648 padded Base64.
+pub fn encode_macaroon_base64(mac: Macaroon) -> str fails { Error } {
+    let raw: Vec<u8> = encode_macaroon_bytes(mac)?
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+/// Decodes a strict canonical RFC 4648 padded Base64 macaroon with strict size and framing checks.
+pub fn decode_macaroon_base64(b64: str) -> Macaroon fails { Error } {
+    if b64.len() > MAX_MACAROON_B64_BYTES {
+        fail Error.MacaroonTooLarge
+    }
+    let raw: Vec<u8> = std.enc.base64_decode_vec(b64, std.enc.Base64.Standard) catch {
+        _ => fail Error.InvalidMacaroonEncoding
+    }
+    decode_macaroon_bytes(raw)?
+}

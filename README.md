@@ -1,0 +1,85 @@
+# `blood-l402`
+
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`) using Blood's unaudited `std.crypto` (`sha256`, `hmac_sha256`, `ct_eq`). Implements compact first-party V2-style macaroons (third-party discharge packets are rejected fail-closed) and strict BOLT-11 invoice prefix/amount/charset parsing (full Bech32 polymod checksum and secp256k1 invoice signature recovery belong to the injected `LightningPayer` node layer). Do **not** use with real mainnet Lightning funds without an independent security audit.
+
+**`blood-l402`** is a pure, deterministic, zero-capability (`caps: []`) **L402 / LSAT** (Lightning HTTP 402) protocol library written in [Blood](https://github.com/anomalyco/blood).
+
+The package declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services** (injecting HTTP transport and Lightning payment via pure Blood services `L402Transport` and `LightningPayer`), and performs **zero floating-point operations**.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production host `needs {}` · service-injected `L402Transport` / `LightningPayer` · zero floats |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 10/10 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (956 cases, 24 corpus, **1,385 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **96.03%** (266/277 viable killed, 11 survived, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_verify_l402_token`: **932.8 ns/iter** (full auth + V2 macaroon + 4 caveats + preimage) · `bench_parse_bolt11_and_headers`: **757.4 ns/iter** (4 BOLT-11s + both L402 headers) |
+
+## Features (`v0.1.0`)
+
+- **Compact Deterministic V2-Style Macaroons (`macaroon.blood`):**
+  - `mint_macaroon(root_key, location, identifier)` derives the domain-separated root key via `HMAC-SHA256("macaroons-key-generator", root_key)` and signs `identifier`.
+  - `add_first_party_caveat(mut mac, caveat)` chains `sig = HMAC-SHA256(sig, caveat)` up to `MAX_CAVEATS = 32`.
+  - `verify_macaroon(mac, root_key, ctx)` verifies the full HMAC-SHA256 chain using constant-time equality (`std.crypto.ct_eq`) before evaluating every first-party caveat **strictly fail-closed** (`expires_at=<u64>`, `service=<name>`, `path_prefix=<prefix>`, `max_sats=<u64>` — unknown or malformed caveats always fail with `Error.UnsatisfiedCaveat`).
+  - Deterministic V2-style binary framing & strict RFC 4648 padded Base64 codecs (`encode_macaroon_bytes`, `decode_macaroon_bytes`, `encode_macaroon_base64`, `decode_macaroon_base64`) bounded by `MAX_MACAROON_BYTES = 8192` and `MAX_CAVEATS = 32`.
+- **Strict BOLT-11 Prefix/Amount Parser & Preimage Binding (`bolt11.blood`):**
+  - `parse_bolt11_prefix(invoice)` parses all 4 Lightning networks (`Mainnet` `lnbc`, `Testnet` `lntb`, `Regtest` `lnbcrt`, `Signet` `lntbs`), optional integer amounts with multipliers (`m`, `u`, `n`, `p`, or bare BTC) into exact `amount_msats: Option<u64>`, rejecting `u64` overflow, leading zeros, sub-millisatoshi `p` fractions, mixed case, invalid Bech32 data characters, and lengths below `MIN_BOLT11_DATA_LEN = 117`.
+  - `msats_to_sats_ceil(msats)` computes overflow-proof `ceil(msats / 1000)` for hard satoshi spend caps.
+  - `verify_preimage(preimage32, expected_payment_hash32)` verifies `SHA-256(preimage32) == expected_payment_hash32` in constant time.
+- **L402 / LSAT Codecs, Paywall Middleware, and Spend-Capped Client (`protocol.blood`):**
+  - `format_www_authenticate` / `parse_www_authenticate` (`L402 macaroon="...", invoice="..."`, plus legacy `LSAT` prefix; strict duplicate-parameter, unknown-parameter, and injection rejection).
+  - `format_authorization` / `parse_authorization` (`L402 <macaroon_b64>:<64_hex_preimage>`, exact 32-byte hex decoding).
+  - Canonical 66-byte L402 v0 macaroon identifier helpers (`encode_l402_identifier`, `decode_l402_identifier`, `extract_l402_payment_hash`).
+  - `verify_l402_request` and `serve_l402_paywall` verifying header syntax, V2 macaroon HMAC chain, fail-closed caveats, and `SHA-256(preimage) == payment_hash` bound into the macaroon identifier.
+  - Pure Blood services `LightningPayer` and `L402Transport`, plus `fetch_with_l402(url, max_sats, expected_network)` / `fetch_request_with_l402` enforcing macaroon pre-validation, network pinning, amount requirement, and hard `max_sats` spend ceiling **strictly before** calling `LightningPayer.pay_invoice`.
+
+## Install
+
+```sh
+blood pkg add github:blood-finance/blood-l402@v0.1.0 --name blood_l402
+```
+
+## Quick Example
+
+```blood
+namespace demo
+
+pub fn call_paid_api(url: str) -> str needs { blood_l402.L402Transport, blood_l402.LightningPayer } fails { blood_l402.Error } {
+    // Hard spend ceiling of 500 sats pinned strictly to Lightning Mainnet before LightningPayer is ever invoked.
+    let outcome: blood_l402.L402FetchOutcome = blood_l402.fetch_with_l402(
+        url,
+        500,
+        blood_l402.LightningNetwork.Mainnet,
+    )?
+    outcome.response.body
+}
+```
+
+## Verification & Benchmarks
+
+Verified on Apple Silicon (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood test --release --engine native
+blood test --release --guard=underflow
+blood test --release --asan
+blood test --fuzz 5s
+blood bench --samples 10 --min-ms 150
+```
+
+| Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `blood_l402.bench_verify_l402_token` | **932.8 ns/iter** | 954.2 ns/iter | 1.8 MiB | Full `Authorization` parse + Base64 V2 macaroon decode + 4-caveat HMAC-SHA256 chain + `SHA-256(preimage)` check |
+| `blood_l402.bench_parse_bolt11_and_headers` | **757.4 ns/iter** | 764.2 ns/iter | 1.8 MiB | 4 BOLT-11 invoices (`lnbc`/`lntb`/`lnbcrt`/`lntbs`) + `WWW-Authenticate` + `Authorization` parse |
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).

@@ -1,0 +1,180 @@
+namespace blood_l402
+
+/// Minimum BOLT-11 Bech32 data-part length: 7 (timestamp) + 104 (65-byte sig) + 6 (checksum).
+pub const MIN_BOLT11_DATA_LEN: u64 = 117
+
+/// Maximum accepted BOLT-11 invoice string length in bytes.
+pub const MAX_BOLT11_BYTES: u64 = 8192
+
+/// Bitcoin Lightning network parsed from a BOLT-11 human-readable prefix.
+@derive(Copy, Eq, Hash, Show)
+pub enum LightningNetwork {
+    Mainnet
+    Testnet
+    Regtest
+    Signet
+}
+
+/// Parsed BOLT-11 invoice header & exact millisatoshi amount metadata.
+@derive(Eq, Show)
+pub struct Bolt11Info {
+    pub network: LightningNetwork
+    pub amount_msats: Option<u64>
+    pub hrp: str
+    pub data_len: u64
+}
+
+/// Converts millisatoshis to satoshis rounding strictly upward (`ceil(msats / 1000)`)
+/// without overflow for any `u64` value.
+pub fn msats_to_sats_ceil(msats: u64) -> u64 {
+    let whole: u64 = msats / 1000
+    if msats % 1000 != 0 { whole + 1 } else { whole }
+}
+
+priv fn to_ascii_lower(ch: u8) -> u8 {
+    if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+}
+
+priv fn is_bech32_data_char(ch: u8) -> bool {
+    let c: u8 = to_ascii_lower(ch)
+    if c >= 'a' && c <= 'z' {
+        return c != 'b' && c != 'i' && c != 'o'
+    }
+    if c >= '0' && c <= '9' {
+        return c != '1'
+    }
+    false
+}
+
+priv fn parse_bolt11_amount_msats(amt: [u8]) -> Option<u64> fails { Error } {
+    let n: u64 = amt.len()
+    if n == 0 {
+        return .None
+    }
+    let last: u8 = amt[n - 1]
+    let mult: u8 = 0u8
+    let digit_end: u64 = n
+    if last == 'm' || last == 'u' || last == 'n' || last == 'p' {
+        mult = last
+        digit_end = n - 1
+    }
+    // BOLT-11 requires a positive integer with no leading zeros before any optional multiplier.
+    if digit_end == 0 || amt[0] == '0' {
+        fail Error.InvalidBolt11
+    }
+    let val: u64 = 0
+    for i in 0..digit_end {
+        let ch: u8 = amt[i]
+        if ch < '0' || ch > '9' {
+            fail Error.InvalidBolt11
+        }
+        let v10: u64 = val.checked_mul(10) catch { _ => fail Error.InvalidBolt11 }
+        val = v10.checked_add((ch - '0').to_u64()) catch { _ => fail Error.InvalidBolt11 }
+    }
+    let msats: u64 = if mult == 0u8 {
+        val.checked_mul(100_000_000_000) catch { _ => fail Error.InvalidBolt11 }
+    } else if mult == 'm' {
+        val.checked_mul(100_000_000) catch { _ => fail Error.InvalidBolt11 }
+    } else if mult == 'u' {
+        val.checked_mul(100_000) catch { _ => fail Error.InvalidBolt11 }
+    } else if mult == 'n' {
+        val.checked_mul(100) catch { _ => fail Error.InvalidBolt11 }
+    } else {
+        // Pico-bitcoin (`p`) = 0.1 msat; BOLT-11 forbids sub-millisatoshi fractions.
+        if val % 10 != 0 {
+            fail Error.InvalidBolt11
+        }
+        val / 10
+    }
+    .Some(msats)
+}
+
+/// Strictly parses a BOLT-11 Lightning invoice prefix, network, exact millisatoshi amount,
+/// Bech32 data charset, case-consistency, and minimum length requirements.
+///
+/// Recognized networks:
+/// - `lnbc` -> `LightningNetwork.Mainnet`
+/// - `lntb` -> `LightningNetwork.Testnet`
+/// - `lnbcrt` -> `LightningNetwork.Regtest`
+/// - `lntbs` -> `LightningNetwork.Signet`
+///
+/// Multipliers (`m`, `u`, `n`, `p`, or bare BTC) are computed in exact integer millisatoshis
+/// with overflow rejection and strict sub-millisatoshi rejection for `p`.
+pub fn parse_bolt11_prefix(invoice: str) -> Bolt11Info fails { Error } {
+    let b: [u8] = invoice
+    let n: u64 = b.len()
+    if n == 0 || n > MAX_BOLT11_BYTES {
+        fail Error.InvalidBolt11
+    }
+
+    // Validate single-case rule and locate the final '1' separator.
+    let has_lower: bool = false
+    let has_upper: bool = false
+    let sep: u64 = n
+    for i in 0..n {
+        let ch: u8 = b[i]
+        if ch >= 'a' && ch <= 'z' {
+            has_lower = true
+        } else if ch >= 'A' && ch <= 'Z' {
+            has_upper = true
+        }
+        if ch == '1' {
+            sep = i
+        }
+    }
+    if has_lower && has_upper {
+        fail Error.InvalidBolt11
+    }
+    if sep == n || sep < 4 {
+        fail Error.InvalidBolt11
+    }
+    let data_len: u64 = n - sep - 1
+    if data_len < MIN_BOLT11_DATA_LEN {
+        fail Error.InvalidBolt11
+    }
+    for i in (sep + 1)..n {
+        if !is_bech32_data_char(b[i]) {
+            fail Error.InvalidBolt11
+        }
+    }
+
+    // Normalize HRP to lowercase for deterministic network and multiplier matching.
+    let hrp_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sep)
+    for i in 0..sep {
+        hrp_buf.push_byte(to_ascii_lower(b[i]))
+    }
+    let hrp: str = hrp_buf.to_str() catch { _ => fail Error.InvalidBolt11 }
+
+    let network: LightningNetwork = LightningNetwork.Mainnet
+    let prefix_len: u64 = 4
+    if hrp.starts_with("lnbcrt") {
+        network = LightningNetwork.Regtest
+        prefix_len = 6
+    } else if hrp.starts_with("lntbs") {
+        network = LightningNetwork.Signet
+        prefix_len = 5
+    } else if hrp.starts_with("lnbc") {
+        network = LightningNetwork.Mainnet
+        prefix_len = 4
+    } else if hrp.starts_with("lntb") {
+        network = LightningNetwork.Testnet
+        prefix_len = 4
+    } else {
+        fail Error.InvalidBolt11
+    }
+
+    let hrp_bytes: [u8] = hrp
+    let amount_msats: Option<u64> = parse_bolt11_amount_msats(hrp_bytes[prefix_len..sep])?
+    Bolt11Info {
+        network,
+        amount_msats,
+        hrp,
+        data_len,
+    }
+}
+
+/// Verifies that `SHA-256(preimage32) == expected_payment_hash32` using constant-time equality.
+pub fn verify_preimage(preimage32: [u8; 32], expected_payment_hash32: [u8; 32]) -> bool {
+    let digest: [u8; 32] = std.crypto.sha256(preimage32)
+    std.crypto.ct_eq(digest, expected_payment_hash32)
+}

@@ -1,0 +1,72 @@
+namespace blood_l402
+
+/// Benchmarks full L402 request verification: `Authorization` parse + Base64 V2 macaroon decode
+/// + 4-caveat HMAC-SHA256 chain verification + `SHA-256(preimage)` binding.
+pub fn bench_verify_l402_token(mut b: std.perf.Bencher) -> u64 {
+    let root_key: [u8; 32] = [0x42u8; 32]
+    let preimage: [u8; 32] = [0x99u8; 32]
+    let pay_hash: [u8; 32] = std.crypto.sha256(preimage)
+    let token_id: [u8; 32] = [0x11u8; 32]
+    let id: Vec<u8> = encode_l402_identifier(pay_hash, token_id)
+    let mac: Macaroon = mint_macaroon(root_key, "api.blood-finance.dev", id)
+    let _ = try add_first_party_caveat(mut mac, "service=quotes")
+    let _ = try add_first_party_caveat(mut mac, "path_prefix=/v1/")
+    let _ = try add_first_party_caveat(mut mac, "expires_at=1800000000")
+    let _ = try add_first_party_caveat(mut mac, "max_sats=500")
+    let mac_b64: str = (try encode_macaroon_base64(mac)).ok() ?? ""
+    let auth_hdr: str = (try format_authorization(L402Token { macaroon_b64: mac_b64, preimage })).ok() ?? ""
+    let ctx: VerifyContext = VerifyContext {
+        now_unix: 1_750_000_000,
+        service: "quotes",
+        path: "/v1/btcusd",
+        invoice_sats: 100,
+    }
+
+    let verified_count: u64 = 0
+    while b.step() {
+        let res: Result<VerifiedL402, Error> = try verify_l402_request(
+            auth_hdr,
+            root_key,
+            extract_l402_payment_hash,
+            ctx,
+        )
+        assert res.is_ok()
+        verified_count += 1
+    }
+    verified_count.black_box()
+}
+
+/// Benchmarks strict BOLT-11 prefix/amount parsing alongside L402 `WWW-Authenticate`
+/// and `Authorization` header parsing.
+pub fn bench_parse_bolt11_and_headers(mut b: std.perf.Bencher) -> u64 {
+    let data: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn5"
+    let invoices: [str; 4] = [
+        "lnbc2500u1${data}",
+        "lntb20m1${data}",
+        "lnbcrt10n1${data}",
+        "lntbs500p1${data}",
+    ]
+    let www_hdr: str = "L402 macaroon=\"AgIDYWJjAA==\", invoice=\"lnbc2500u1${data}\""
+    let auth_hdr: str = "L402 AgIDYWJjAA==:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    let acc: u64 = 0
+    while b.step() {
+        for i in 0..4 {
+            let info_res: Result<Bolt11Info, Error> = try parse_bolt11_prefix(invoices[i])
+            if info_res is .Ok(info) {
+                if info.amount_msats is .Some(msats) {
+                    acc += msats
+                }
+            }
+        }
+        let ch_res: Result<L402Challenge, Error> = try parse_www_authenticate(www_hdr)
+        if ch_res is .Ok(ch) {
+            acc += ch.invoice.len()
+        }
+        let tok_res: Result<L402Token, Error> = try parse_authorization(auth_hdr)
+        if tok_res is .Ok(tok) {
+            acc += tok.preimage[0].to_u64()
+        }
+    }
+    acc.black_box()
+}

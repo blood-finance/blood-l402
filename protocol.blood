@@ -1,0 +1,498 @@
+namespace blood_l402
+
+/// Standard L402 HTTP header names and auth schemes.
+pub const HEADER_WWW_AUTHENTICATE: str = "WWW-Authenticate"
+pub const HEADER_AUTHORIZATION: str = "Authorization"
+pub const SCHEME_L402: str = "L402"
+pub const SCHEME_LSAT: str = "LSAT"
+
+/// Canonical L402 v0 macaroon identifier length: `version (2 BE) || payment_hash (32) || token_id (32)`.
+pub const L402_IDENTIFIER_V0_LEN: u64 = 66
+
+/// Single HTTP header key-value pair.
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Minimal transport-agnostic HTTP request used by L402 clients and paywall middleware.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<HttpHeader>
+    pub body: str = ""
+}
+
+/// Minimal transport-agnostic HTTP response.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+    pub body: str = ""
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if to_ascii_lower(ab[i]) != to_ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive HTTP header lookup on `HttpRequest`.
+pub fn HttpRequest.header_value(req: HttpRequest, target: str) -> Option<str> {
+    for h in req.headers {
+        if eq_ascii_ci(h.name, target) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// Case-insensitive HTTP header lookup on `HttpResponse`.
+pub fn HttpResponse.header_value(resp: HttpResponse, target: str) -> Option<str> {
+    for h in resp.headers {
+        if eq_ascii_ci(h.name, target) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// Parsed L402 / LSAT `WWW-Authenticate` challenge (`macaroon` + `invoice`).
+@derive(Eq, Show)
+pub struct L402Challenge {
+    pub macaroon_b64: str
+    pub invoice: str
+}
+
+/// Parsed L402 / LSAT `Authorization` credential (`macaroon_b64` + 32-byte preimage).
+@derive(Eq, Show)
+pub struct L402Token {
+    pub macaroon_b64: str
+    pub preimage: [u8; 32]
+}
+
+/// Canonical L402 v0 macaroon identifier payload (`version = 0 || payment_hash || token_id`).
+@derive(Eq, Show)
+pub struct L402Identifier {
+    pub version: u16
+    pub payment_hash: [u8; 32]
+    pub token_id: [u8; 32]
+}
+
+/// Result returned after verifying an L402 `Authorization` header, macaroon chain, caveats, and preimage.
+@derive(Eq, Show)
+pub struct VerifiedL402 {
+    pub macaroon: Macaroon
+    pub payment_hash: [u8; 32]
+    pub preimage: [u8; 32]
+}
+
+/// Outcome returned by `fetch_with_l402` and `fetch_request_with_l402`.
+@derive(Eq)
+pub struct L402FetchOutcome {
+    pub response: HttpResponse
+    pub paid: bool = false
+    pub amount_msats: Option<u64> = .None
+    pub preimage: Option<[u8; 32]> = .None
+}
+
+/// Swappable Lightning invoice payer service.
+/// Pays a validated BOLT-11 invoice up to `max_sats` and returns the 32-byte payment preimage.
+pub service LightningPayer {
+    fn pay_invoice(invoice: str, max_sats: u64) -> [u8; 32] fails { Error }
+}
+
+/// Swappable HTTP transport service for L402 clients.
+pub service L402Transport {
+    fn send(req: HttpRequest) -> HttpResponse fails { Error }
+}
+
+/// Encodes a canonical 66-byte L402 v0 macaroon identifier (`0x0000 || payment_hash || token_id`).
+pub fn encode_l402_identifier(payment_hash: [u8; 32], token_id: [u8; 32]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(L402_IDENTIFIER_V0_LEN)
+    out.push_u16_be(0u16)
+    out.push_bytes(payment_hash)
+    out.push_bytes(token_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a canonical 66-byte L402 v0 macaroon identifier.
+pub fn decode_l402_identifier(id: [u8]) -> L402Identifier fails { Error } {
+    if id.len() != L402_IDENTIFIER_V0_LEN || id[0] != 0u8 || id[1] != 0u8 {
+        fail Error.InvalidMacaroonEncoding
+    }
+    let payment_hash: [u8; 32] = [0u8; 32]
+    let token_id: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        payment_hash[i] = id[2 + i]
+        token_id[i] = id[34 + i]
+    }
+    L402Identifier {
+        version: 0u16,
+        payment_hash,
+        token_id,
+    }
+}
+
+/// Extracts the 32-byte `payment_hash` from a canonical 66-byte L402 v0 macaroon identifier.
+pub fn extract_l402_payment_hash(id: [u8]) -> Option<[u8; 32]> {
+    match try decode_l402_identifier(id) {
+        .Ok(parsed) => .Some(parsed.payment_hash)
+        .Err(_) => .None
+    }
+}
+
+priv fn is_safe_quoted_token(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return false
+    }
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch < 0x21u8 || ch > 0x7Eu8 || ch == '"' || ch == '\\' || ch == ',' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_auth_macaroon(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return false
+    }
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch < 0x21u8 || ch > 0x7Eu8 || ch == ':' {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats an L402 `WWW-Authenticate` header (`L402 macaroon="...", invoice="..."`).
+/// Rejects empty values or header-injection characters.
+pub fn format_www_authenticate(challenge: L402Challenge) -> str fails { Error } {
+    if !is_safe_quoted_token(challenge.macaroon_b64) || !is_safe_quoted_token(challenge.invoice) {
+        fail Error.InvalidHeader
+    }
+    "L402 macaroon=\"${challenge.macaroon_b64}\", invoice=\"${challenge.invoice}\""
+}
+
+priv fn skip_hws(b: [u8], pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn consume_l402_or_lsat_scheme(header: str) -> u64 fails { Error } {
+    let b: [u8] = header
+    let n: u64 = b.len()
+    let start: u64 = skip_hws(b, 0)
+    if start + 5 >= n {
+        fail Error.InvalidHeader
+    }
+    let scheme: str = header[start..(start + 4)].clone()
+    if !eq_ascii_ci(scheme, SCHEME_L402) && !eq_ascii_ci(scheme, SCHEME_LSAT) {
+        fail Error.InvalidHeader
+    }
+    if b[start + 4] != ' ' && b[start + 4] != '\t' {
+        fail Error.InvalidHeader
+    }
+    let after: u64 = skip_hws(b, start + 5)
+    if after >= n {
+        fail Error.InvalidHeader
+    }
+    after
+}
+
+/// Strictly parses an L402 (or legacy LSAT) `WWW-Authenticate` header:
+/// `L402 macaroon="...", invoice="..."`.
+/// Rejects missing, duplicate, empty, unquoted, or unknown parameters and malformed syntax.
+pub fn parse_www_authenticate(header: str) -> L402Challenge fails { Error } {
+    let b: [u8] = header
+    let n: u64 = b.len()
+    let pos: u64 = consume_l402_or_lsat_scheme(header)?
+
+    let macaroon_opt: Option<str> = .None
+    let invoice_opt: Option<str> = .None
+    let expect_param: bool = true
+
+    while expect_param {
+        pos = skip_hws(b, pos)
+        let key_start: u64 = pos
+        while pos < n && b[pos] != '=' {
+            pos += 1
+        }
+        if pos == key_start || pos + 2 >= n || b[pos + 1] != '"' {
+            fail Error.InvalidHeader
+        }
+        let key: str = header[key_start..pos].clone()
+        pos += 2 // skip `="`
+        let val_start: u64 = pos
+        while pos < n && b[pos] != '"' {
+            let ch: u8 = b[pos]
+            if ch < 0x21u8 || ch > 0x7Eu8 || ch == '\\' || ch == ',' {
+                fail Error.InvalidHeader
+            }
+            pos += 1
+        }
+        if pos == val_start || pos >= n {
+            fail Error.InvalidHeader
+        }
+        let val: str = header[val_start..pos].clone()
+        pos += 1 // skip closing `"`
+
+        if eq_ascii_ci(key, "macaroon") {
+            if macaroon_opt.is_some() {
+                fail Error.InvalidHeader
+            }
+            macaroon_opt = .Some(val)
+        } else if eq_ascii_ci(key, "invoice") {
+            if invoice_opt.is_some() {
+                fail Error.InvalidHeader
+            }
+            invoice_opt = .Some(val)
+        } else {
+            fail Error.InvalidHeader
+        }
+
+        pos = skip_hws(b, pos)
+        if pos < n {
+            if b[pos] != ',' {
+                fail Error.InvalidHeader
+            }
+            pos += 1
+            expect_param = true
+        } else {
+            expect_param = false
+        }
+    }
+
+    let macaroon_b64: str = match macaroon_opt {
+        .Some(v) => v
+        .None => fail Error.InvalidHeader
+    }
+    let invoice: str = match invoice_opt {
+        .Some(v) => v
+        .None => fail Error.InvalidHeader
+    }
+    L402Challenge {
+        macaroon_b64,
+        invoice,
+    }
+}
+
+/// Formats an L402 `Authorization` header (`L402 <macaroon_b64>:<64_hex_preimage>`).
+pub fn format_authorization(token: L402Token) -> str fails { Error } {
+    if !is_safe_auth_macaroon(token.macaroon_b64) {
+        fail Error.InvalidHeader
+    }
+    let preimage_hex: str = std.enc.hex_32(token.preimage)
+    "L402 ${token.macaroon_b64}:${preimage_hex}"
+}
+
+/// Strictly parses an L402 (or legacy LSAT) `Authorization` header:
+/// `L402 <macaroon_b64>:<64_hex_preimage>`.
+/// Enforces exact 32-byte (64-hex-char) preimage decoding and single-colon framing.
+pub fn parse_authorization(header: str) -> L402Token fails { Error } {
+    let b: [u8] = header
+    let n: u64 = b.len()
+    let start: u64 = consume_l402_or_lsat_scheme(header)?
+    let end: u64 = n
+    while end > start && (b[end - 1] == ' ' || b[end - 1] == '\t') {
+        end -= 1
+    }
+
+    let colon_idx: u64 = end
+    let colon_count: u64 = 0
+    for i in start..end {
+        let ch: u8 = b[i]
+        if ch < 0x21u8 || ch > 0x7Eu8 {
+            fail Error.InvalidHeader
+        }
+        if ch == ':' {
+            colon_idx = i
+            colon_count += 1
+        }
+    }
+    if colon_count != 1 || colon_idx == start {
+        fail Error.InvalidHeader
+    }
+    let preimage_len: u64 = end - colon_idx - 1
+    if preimage_len != 64 {
+        fail Error.InvalidHeader
+    }
+    let macaroon_b64: str = header[start..colon_idx].clone()
+    let preimage_hex: str = header[(colon_idx + 1)..end].clone()
+    let raw_pre: Vec<u8> = std.enc.hex_decode_vec(preimage_hex) catch {
+        _ => fail Error.InvalidHeader
+    }
+    let preimage: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        preimage[i] = raw_pre[i]
+    }
+    L402Token {
+        macaroon_b64,
+        preimage,
+    }
+}
+
+/// Server-side L402 request verifier:
+/// 1. Parses the `Authorization` header (`L402 <macaroon_b64>:<64_hex_preimage>`).
+/// 2. Decodes the canonical Base64 V2 macaroon.
+/// 3. Verifies the full HMAC-SHA256 signature chain (constant-time) and all first-party caveats fail-closed.
+/// 4. Extracts the expected 32-byte Lightning `payment_hash` from the macaroon identifier.
+/// 5. Verifies `SHA-256(preimage) == expected_payment_hash` in constant time.
+pub fn verify_l402_request(
+    auth_header: str,
+    root_key: [u8; 32],
+    expected_payment_hash_from_id: ([u8]) -> Option<[u8; 32]>,
+    ctx: VerifyContext,
+) -> VerifiedL402 fails { Error } {
+    let token: L402Token = parse_authorization(auth_header)?
+    let mac: Macaroon = decode_macaroon_base64(token.macaroon_b64)?
+    verify_macaroon(mac, root_key, ctx)?
+    let expected_hash: [u8; 32] = match expected_payment_hash_from_id(mac.identifier) {
+        .Some(h) => h
+        .None => fail Error.InvalidMacaroonEncoding
+    }
+    if !verify_preimage(token.preimage, expected_hash) {
+        fail Error.PaymentHashMismatch
+    }
+    VerifiedL402 {
+        macaroon: mac,
+        payment_hash: expected_hash,
+        preimage: token.preimage,
+    }
+}
+
+/// Server-side L402 paywall middleware.
+/// Returns `402 Payment Required` with `WWW-Authenticate` when `Authorization` is missing or invalid;
+/// invokes `on_authorized(verified)` only after cryptographic verification of macaroon + caveats + preimage.
+pub fn serve_l402_paywall(
+    req: HttpRequest,
+    challenge: L402Challenge,
+    root_key: [u8; 32],
+    expected_payment_hash_from_id: ([u8]) -> Option<[u8; 32]>,
+    ctx: VerifyContext,
+    on_authorized: (VerifiedL402) -> HttpResponse,
+) -> HttpResponse fails { Error } {
+    let www_auth: str = format_www_authenticate(challenge)?
+    let auth_hdr: str = match req.header_value(HEADER_AUTHORIZATION) {
+        .Some(v) => v
+        .None => {
+            return HttpResponse {
+                status: 402u16,
+                headers: [HttpHeader { name: HEADER_WWW_AUTHENTICATE, value: www_auth }],
+                body: "Payment Required",
+            }
+        }
+    }
+    let verified: VerifiedL402 = match try verify_l402_request(
+        auth_hdr,
+        root_key,
+        expected_payment_hash_from_id,
+        ctx,
+    ) {
+        .Ok(v) => v
+        .Err(_) => {
+            return HttpResponse {
+                status: 402u16,
+                headers: [HttpHeader { name: HEADER_WWW_AUTHENTICATE, value: www_auth }],
+                body: "Payment Required",
+            }
+        }
+    }
+    on_authorized(verified)
+}
+
+/// Sends an `HttpRequest` through `L402Transport`; on `402 Payment Required`:
+/// 1. Strictly parses `WWW-Authenticate` (`L402` or legacy `LSAT`).
+/// 2. Pre-validates the Base64 V2 macaroon encoding before paying.
+/// 3. Strictly parses the BOLT-11 invoice prefix & exact millisatoshi amount.
+/// 4. Enforces `expected_network` pinning and hard `max_sats` spend ceiling (`ceil(msats / 1000) <= max_sats`)
+///    BEFORE invoking `LightningPayer.pay_invoice`.
+/// 5. Strips any prior `Authorization` header, attaches `L402 <macaroon_b64>:<preimage_hex>`, and retries.
+pub fn fetch_request_with_l402(
+    req: HttpRequest,
+    max_sats: u64,
+    expected_network: LightningNetwork,
+) -> L402FetchOutcome needs { L402Transport, LightningPayer } fails { Error } {
+    let first: HttpResponse = L402Transport.send(req)?
+    if first.status != 402u16 {
+        return L402FetchOutcome { response: first }
+    }
+    let www_auth: str = match first.header_value(HEADER_WWW_AUTHENTICATE) {
+        .Some(v) => v
+        .None => fail Error.InvalidHeader
+    }
+    let challenge: L402Challenge = parse_www_authenticate(www_auth)?
+    let _ = decode_macaroon_base64(challenge.macaroon_b64)?
+    let bolt11: Bolt11Info = parse_bolt11_prefix(challenge.invoice)?
+    if bolt11.network != expected_network {
+        fail Error.NetworkMismatch
+    }
+    let msats: u64 = match bolt11.amount_msats {
+        .Some(v) => v
+        .None => fail Error.InvalidBolt11
+    }
+    if msats_to_sats_ceil(msats) > max_sats {
+        fail Error.SpendLimitExceeded
+    }
+
+    let preimage: [u8; 32] = LightningPayer.pay_invoice(challenge.invoice, max_sats)?
+    let auth_val: str = format_authorization(L402Token {
+        macaroon_b64: challenge.macaroon_b64,
+        preimage,
+    })?
+    let retry_headers: Vec<HttpHeader> = []
+    for h in req.headers {
+        if !eq_ascii_ci(h.name, HEADER_AUTHORIZATION) {
+            retry_headers.push(h.clone())
+        }
+    }
+    retry_headers.push(HttpHeader { name: HEADER_AUTHORIZATION, value: auth_val })
+    let paid_req: HttpRequest = HttpRequest {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        headers: retry_headers,
+        body: req.body.clone(),
+    }
+    let second: HttpResponse = L402Transport.send(paid_req)?
+    L402FetchOutcome {
+        response: second,
+        paid: true,
+        amount_msats: .Some(msats),
+        preimage: .Some(preimage),
+    }
+}
+
+/// Performs an HTTP `GET` to `url` via `L402Transport`, automatically handling `402 Payment Required`
+/// challenges while enforcing `expected_network` pinning and the hard `max_sats` spend ceiling
+/// before calling `LightningPayer`.
+pub fn fetch_with_l402(
+    url: str,
+    max_sats: u64,
+    expected_network: LightningNetwork,
+) -> L402FetchOutcome needs { L402Transport, LightningPayer } fails { Error } {
+    let req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: url.clone(),
+        headers: [],
+        body: "",
+    }
+    fetch_request_with_l402(req, max_sats, expected_network)?
+}
