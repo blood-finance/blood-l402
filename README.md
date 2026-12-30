@@ -1,10 +1,31 @@
-# `blood-l402`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-l402 — Lightning L402 / LSAT macaroons, BOLT-11 payment_hash binding & HTTP 402 paywall" width="100%" />
+  </picture>
+</div>
 
-**A pure, deterministic, zero-capability (`caps: []`) L402 / LSAT (Lightning HTTP 402) macaroon, BOLT-11 parser, and spend-capped paywall library written in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>Lightning L402 / LSAT macaroons, BOLT-11 payment_hash binding &amp; HTTP 402 paywall.</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`) using Blood's unaudited `std.crypto` (`sha256`, `hmac_sha256`, `ct_eq`). Implements compact first-party V2-style macaroons (third-party discharge packets are rejected fail-closed) and strict BOLT-11 invoice prefix/amount/charset parsing (full Bech32 polymod checksum and secp256k1 invoice signature recovery belong to the injected `LightningPayer` node layer). Do **not** use with real mainnet Lightning funds without an independent security audit.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-95.56%25-238636?style=flat-square" alt="Mutation kill rate 95.56%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services** (injecting HTTP transport and Lightning payment via pure Blood services `L402Transport` and `LightningPayer`), and performs **zero floating-point operations**.
+<p align="center">
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="#quick-example">Demo</a> ·
+  <a href="https://github.com/blood-finance">Blood Finance Org</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Verification & Performance Scorecard
 
