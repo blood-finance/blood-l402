@@ -1,10 +1,10 @@
 # `blood-l402`
 
+**A pure, deterministic, zero-capability (`caps: []`) L402 / LSAT (Lightning HTTP 402) macaroon, BOLT-11 parser, and spend-capped paywall library written in [Blood](https://github.com/anomalyco/blood).**
+
 > **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`) using Blood's unaudited `std.crypto` (`sha256`, `hmac_sha256`, `ct_eq`). Implements compact first-party V2-style macaroons (third-party discharge packets are rejected fail-closed) and strict BOLT-11 invoice prefix/amount/charset parsing (full Bech32 polymod checksum and secp256k1 invoice signature recovery belong to the injected `LightningPayer` node layer). Do **not** use with real mainnet Lightning funds without an independent security audit.
 
-**`blood-l402`** is a pure, deterministic, zero-capability (`caps: []`) **L402 / LSAT** (Lightning HTTP 402) protocol library written in [Blood](https://github.com/anomalyco/blood).
-
-The package declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services** (injecting HTTP transport and Lightning payment via pure Blood services `L402Transport` and `LightningPayer`), and performs **zero floating-point operations**.
+Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services** (injecting HTTP transport and Lightning payment via pure Blood services `L402Transport` and `LightningPayer`), and performs **zero floating-point operations**.
 
 ## Verification & Performance Scorecard
 
@@ -57,6 +57,8 @@ pub fn call_paid_api() -> str needs { blood_l402.L402Transport, blood_l402.Light
     outcome.response.body
 }
 ```
+
+> Star `blood-l402` to keep fail-closed V2 macaroons, BOLT-11 payment-hash binding, and satoshi-capped L402 clients handy.
 
 ## Verification & Benchmarks
 
