@@ -1,6 +1,6 @@
 # Security Policy (`blood-l402`)
 
-> **Pre-Alpha / Unaudited:** `blood-l402` is experimental, built on pre-alpha `anomalyco/blood` (`v0.0.26`), and relies on Blood's unaudited `std.crypto` primitives (`sha256`, `hmac_sha256`, `ct_eq`). It implements a BOLT-11 header/amount/charset parser (not full Bech32 checksum or secp256k1 invoice signature recovery) and first-party V2-style macaroons (third-party discharge macaroons are rejected fail-closed). Do **not** deploy with real mainnet Lightning funds without an independent security audit and hardened LND/CLN/Phoenixd payer integration.
+> **Pre-Alpha / Unaudited:** `blood-l402` is experimental, built on pre-alpha `anomalyco/blood` (`v0.0.28`), and relies on Blood's unaudited `std.crypto` primitives (`sha256`, `hmac_sha256`, `ct_eq`). It implements a BOLT-11 header/amount/charset parser (not full Bech32 checksum or secp256k1 invoice signature recovery) and first-party V2-style macaroons (third-party discharge macaroons are rejected fail-closed). Do **not** deploy with real mainnet Lightning funds without an independent security audit and hardened LND/CLN/Phoenixd payer integration.
 
 ## Security Scope
 

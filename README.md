@@ -2,13 +2,13 @@
 
 **A pure, deterministic, zero-capability (`caps: []`) L402 / LSAT (Lightning HTTP 402) macaroon, BOLT-11 parser, and spend-capped paywall library written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`) using Blood's unaudited `std.crypto` (`sha256`, `hmac_sha256`, `ct_eq`). Implements compact first-party V2-style macaroons (third-party discharge packets are rejected fail-closed) and strict BOLT-11 invoice prefix/amount/charset parsing (full Bech32 polymod checksum and secp256k1 invoice signature recovery belong to the injected `LightningPayer` node layer). Do **not** use with real mainnet Lightning funds without an independent security audit.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`) using Blood's unaudited `std.crypto` (`sha256`, `hmac_sha256`, `ct_eq`). Implements compact first-party V2-style macaroons (third-party discharge packets are rejected fail-closed) and strict BOLT-11 invoice prefix/amount/charset parsing (full Bech32 polymod checksum and secp256k1 invoice signature recovery belong to the injected `LightningPayer` node layer). Do **not** use with real mainnet Lightning funds without an independent security audit.
 
 Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services** (injecting HTTP transport and Lightning payment via pure Blood services `L402Transport` and `LightningPayer`), and performs **zero floating-point operations**.
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production host `needs {}` · service-injected `L402Transport` / `LightningPayer` · zero floats |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 11/11 VM & `-O3` native · `--guard=underflow` · `--asan` |
