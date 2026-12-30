@@ -14,6 +14,40 @@ priv fn make_bolt11(hrp: str, data_len: u64) -> str {
     "${hrp}1${data}"
 }
 
+priv fn encode_bolt11_hash_words(hash: [u8; 32]) -> str {
+    let alphabet: [u8] = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(52)
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0..32 {
+        acc = (acc << 8u32) | hash[i].to_u32()
+        bits += 8u32
+        while bits >= 5u32 {
+            bits -= 5u32
+            let idx: u64 = ((acc >> bits) & 0x1Fu32).to_u64()
+            out.push_byte(alphabet[idx])
+        }
+        acc = acc & ((1u32 << bits) - 1u32)
+    }
+    if bits > 0u32 {
+        let idx: u64 = ((acc << (5u32 - bits)) & 0x1Fu32).to_u64()
+        out.push_byte(alphabet[idx])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn make_bolt11_with_tagged(hrp: str, tagged: str) -> str {
+    let ts: str = make_bech32_data(7)
+    let trailer: str = make_bech32_data(110)
+    "${hrp}1${ts}${tagged}${trailer}"
+}
+
+priv fn make_bolt11_with_hash(hrp: str, pay_hash: [u8; 32]) -> str {
+    let p_words: str = encode_bolt11_hash_words(pay_hash)
+    // tag 'p' (1), data_length = 52 = 1*32 + 20 ('p' + '5')
+    make_bolt11_with_tagged(hrp, "pp5${p_words}")
+}
+
 priv fn make_test_key(tag: u8) -> [u8; 32] {
     let k: [u8; 32] = [0u8; 32]
     for i in 0..32 {
@@ -466,6 +500,54 @@ test "bolt11 rejects sub-msat rounding, overflow, invalid chars, mixed case, sho
     assert !verify_preimage(pre, bad_h)
 }
 
+test "bolt11 extracts payment_hash from spec vector and rejects missing, duplicate, or malformed p fields" {
+    // Official BOLT-11 Appendix A test vector with payment_hash = 00010203040506070809 (x3) || 0102
+    let spec_inv: str = "lnbc2500u1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpuaztrnwngzn3kdzw5hydlzf03qdgm2hdq27cqv3agm2awhz5se903vruatfhq77w3ls4evs3ch9zw97j25emudupq63nyw24cg27h2rspfj9srp"
+    let expected_spec_hash: [u8; 32] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8,
+        0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8,
+        0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x01u8, 0x02u8,
+    ]
+    assert extract_bolt11_payment_hash(spec_inv)? == expected_spec_hash
+
+    // All-uppercase BOLT-11 invoice with payment_hash extracts identically
+    let upper_inv: str = "LNBC2500U1PVJLUEZPP5QQQSYQCYQ5RQWZQFQQQSYQCYQ5RQWZQFQQQSYQCYQ5RQWZQFQYPQDQ5XYSXXATSYP3K7ENXV4JSXQZPUAZTRNWNGZN3KDZW5HYDLZF03QDGM2HDQ27CQV3AGM2AWHZ5SE903VRUATFHQ77W3LS4EVS3CH9ZW97J25EMUDUPQ63NYW24CG27H2RSPFJ9SRP"
+    assert extract_bolt11_payment_hash(upper_inv)? == expected_spec_hash
+
+    // Roundtrip with preceding multi-word (len >= 32, exercises len_hi * 32) and trailing tagged fields
+    let pay_hash: [u8; 32] = std.crypto.sha256(make_test_preimage(0x4Du8))
+    let p_words: str = encode_bolt11_hash_words(pay_hash)
+    // Preceding tag 'd' (13) with len = 35 = 1*32 + 3 ('p' + 'r'), followed by 'p' (52), followed by 'x' (len 2 = 'qz') and empty 'd' (len 0 = 'qq', exact tagged_end - pos == 3)
+    let d_field: str = "dpr${make_bech32_data(35)}"
+    let x_field: str = "xqz${make_bech32_data(2)}"
+    let multi_inv: str = make_bolt11_with_tagged("lnbc10u", "${d_field}pp5${p_words}${x_field}dqq")
+    assert extract_bolt11_payment_hash(multi_inv)? == pay_hash
+
+    // Reject missing p field (0 tagged fields, or only 'd' field)
+    assert (try extract_bolt11_payment_hash(make_bolt11("lnbc10u", MIN_BOLT11_DATA_LEN))) == .Err(Error.InvalidBolt11)
+    assert (try extract_bolt11_payment_hash(make_bolt11_with_tagged("lnbc10u", d_field))) == .Err(Error.InvalidBolt11)
+
+    // Reject duplicate p field
+    let dup_inv: str = make_bolt11_with_tagged("lnbc10u", "pp5${p_words}pp5${p_words}")
+    assert (try extract_bolt11_payment_hash(dup_inv)) == .Err(Error.InvalidBolt11)
+
+    // Reject wrong p field length (51 = 'pn' or 53 = 'p4')
+    let short_p: str = make_bolt11_with_tagged("lnbc10u", "ppn${make_bech32_data(51)}")
+    let long_p: str = make_bolt11_with_tagged("lnbc10u", "pp4${make_bech32_data(53)}")
+    assert (try extract_bolt11_payment_hash(short_p)) == .Err(Error.InvalidBolt11)
+    assert (try extract_bolt11_payment_hash(long_p)) == .Err(Error.InvalidBolt11)
+
+    // Reject non-zero trailing 4 BIP-173 padding bits on the 52nd word of p field
+    let dirty_p_words: str = "${p_words[0..51]}p" // 'p' = 1 -> bit 0 set in low 4 padding bits!
+    let dirty_pad_inv: str = make_bolt11_with_tagged("lnbc10u", "pp5${dirty_p_words}")
+    assert (try extract_bolt11_payment_hash(dirty_pad_inv)) == .Err(Error.InvalidBolt11)
+
+    // Reject truncated tag header (1 or 2 leftover words) and field length overrunning tagged_end
+    assert (try extract_bolt11_payment_hash(make_bolt11_with_tagged("lnbc10u", "pp5${p_words}dq"))) == .Err(Error.InvalidBolt11)
+    assert (try extract_bolt11_payment_hash(make_bolt11_with_tagged("lnbc10u", "pp5${p_words}dq5qqq"))) == .Err(Error.InvalidBolt11)
+}
+
 // =============================================================================
 // 3. L402 / LSAT Headers, Identifiers, Paywall Verifier, and Spend-Capped Client
 // =============================================================================
@@ -624,8 +706,11 @@ test "verify_l402_request and serve_l402_paywall verify macaroon, caveats, and S
     // Extractor returning None fails InvalidMacaroonEncoding!
     assert (try verify_l402_request(auth_hdr, root_key, { _ => .None }, ctx)) == .Err(Error.InvalidMacaroonEncoding)
 
-    // serve_l402_paywall: missing auth -> 402, invalid auth -> 402, valid auth -> 200
-    let inv: str = make_bolt11("lnbc2500n", MIN_BOLT11_DATA_LEN)
+    // serve_l402_paywall (L402 §4.1):
+    // - missing Authorization -> 402 Payment Required with WWW-Authenticate challenge
+    // - invalid presented Authorization (bad preimage, bad sig, expired caveat, malformed header, bad macaroon) -> 401 Unauthorized (NOT 402!)
+    // - valid Authorization -> 200
+    let inv: str = make_bolt11_with_hash("lnbc2500n", pay_hash)
     let ch: L402Challenge = L402Challenge { macaroon_b64: mac_b64.clone(), invoice: inv }
 
     let unauth_req: HttpRequest = HttpRequest { method: "GET", url: "https://api.example.com/v1/btc", headers: [] }
@@ -634,21 +719,66 @@ test "verify_l402_request and serve_l402_paywall verify macaroon, caveats, and S
     }?
     assert r402.status == 402u16 && r402.header_value(HEADER_WWW_AUTHENTICATE).is_some()
 
-    let bad_req: HttpRequest = HttpRequest {
+    // Invalid preimage with valid macaroon -> 401 Unauthorized (without WWW-Authenticate re-payment challenge!)
+    let bad_pre_req: HttpRequest = HttpRequest {
         method: "GET",
         url: "https://api.example.com/v1/btc",
         headers: [HttpHeader { name: HEADER_AUTHORIZATION, value: bad_pre_hdr }],
     }
-    let r402_bad: HttpResponse = serve_l402_paywall(bad_req, ch, root_key, extract_l402_payment_hash, ctx) { _ =>
+    let r401_pre: HttpResponse = serve_l402_paywall(bad_pre_req, ch, root_key, extract_l402_payment_hash, ctx) { _ =>
         HttpResponse { status: 200u16, headers: [], body: "paid" }
     }?
-    assert r402_bad.status == 402u16
+    assert r401_pre.status == 401u16 && r401_pre.header_value(HEADER_WWW_AUTHENTICATE).is_none()
+    assert r401_pre.body == "Unauthorized: invalid preimage"
 
+    // Bad macaroon signature -> 401 Unauthorized
+    let wrong_root: [u8; 32] = make_test_key(0x62u8)
+    let bad_sig_mac: str = make_valid_macaroon_b64(wrong_root, preimage)?
+    let bad_sig_hdr: str = format_authorization(L402Token { macaroon_b64: bad_sig_mac, preimage })?
+    let bad_sig_req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: "https://api.example.com/v1/btc",
+        headers: [HttpHeader { name: HEADER_AUTHORIZATION, value: bad_sig_hdr }],
+    }
+    let r401_sig: HttpResponse = serve_l402_paywall(bad_sig_req, ch, root_key, extract_l402_payment_hash, ctx) { _ =>
+        HttpResponse { status: 200u16, headers: [], body: "paid" }
+    }?
+    assert r401_sig.status == 401u16 && r401_sig.body == "Unauthorized: invalid macaroon signature"
+
+    // Expired caveat -> 401 Unauthorized
     let ok_req: HttpRequest = HttpRequest {
         method: "GET",
         url: "https://api.example.com/v1/btc",
         headers: [HttpHeader { name: HEADER_AUTHORIZATION, value: auth_hdr }],
     }
+    let r401_exp: HttpResponse = serve_l402_paywall(ok_req.clone(), ch, root_key, extract_l402_payment_hash, expired_ctx) { _ =>
+        HttpResponse { status: 200u16, headers: [], body: "paid" }
+    }?
+    assert r401_exp.status == 401u16 && r401_exp.body == "Unauthorized: unsatisfied macaroon caveat"
+
+    // Malformed Authorization header -> 401 Unauthorized
+    let malformed_req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: "https://api.example.com/v1/btc",
+        headers: [HttpHeader { name: HEADER_AUTHORIZATION, value: "L402 malformed" }],
+    }
+    let r401_hdr: HttpResponse = serve_l402_paywall(malformed_req, ch, root_key, extract_l402_payment_hash, ctx) { _ =>
+        HttpResponse { status: 200u16, headers: [], body: "paid" }
+    }?
+    assert r401_hdr.status == 401u16 && r401_hdr.body == "Unauthorized: invalid L402 Authorization header"
+
+    // Corrupt Base64 macaroon -> 401 Unauthorized
+    let corrupt_mac_hdr: str = format_authorization(L402Token { macaroon_b64: "AAAA", preimage })?
+    let corrupt_req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: "https://api.example.com/v1/btc",
+        headers: [HttpHeader { name: HEADER_AUTHORIZATION, value: corrupt_mac_hdr }],
+    }
+    let r401_mac: HttpResponse = serve_l402_paywall(corrupt_req, ch, root_key, extract_l402_payment_hash, ctx) { _ =>
+        HttpResponse { status: 200u16, headers: [], body: "paid" }
+    }?
+    assert r401_mac.status == 401u16 && r401_mac.body == "Unauthorized: invalid L402 macaroon"
+
     let r200: HttpResponse = serve_l402_paywall(ok_req, ch, root_key, extract_l402_payment_hash, ctx) { v =>
         assert v.payment_hash == pay_hash
         HttpResponse { status: 200u16, headers: [], body: "paid-ok" }
@@ -706,6 +836,60 @@ priv layer MockPaywalledTransport(
     }
 }
 
+priv layer PanicIfSentTransport: L402Transport {
+    fn send(_req: HttpRequest) -> HttpResponse fails { Error } {
+        assert false // MUST NEVER BE CALLED for insecure non-https:// transport!
+        HttpResponse { status: 500u16, headers: [], body: "" }
+    }
+}
+
+priv layer MockStripPriorAuthTransport(
+    root_key: [u8; 32],
+    mac_b64: str,
+    invoice: str,
+): L402Transport {
+    fn send(req: HttpRequest) -> HttpResponse fails { Error } {
+        let auth_count: u64 = 0
+        for h in req.headers {
+            if eq_ascii_ci(h.name, HEADER_AUTHORIZATION) {
+                auth_count += 1
+            }
+        }
+        assert auth_count <= 1
+        match req.header_value(HEADER_AUTHORIZATION) {
+            .Some(v) => {
+                if v == "Bearer upstream-old" {
+                    let ch: L402Challenge = L402Challenge {
+                        macaroon_b64: mac_b64.clone(),
+                        invoice: invoice.clone(),
+                    }
+                    let www_auth: str = format_www_authenticate(ch)?
+                    return HttpResponse {
+                        status: 402u16,
+                        headers: [HttpHeader { name: HEADER_WWW_AUTHENTICATE, value: www_auth }],
+                        body: "Payment Required",
+                    }
+                }
+            }
+            .None => {}
+        }
+        let ch: L402Challenge = L402Challenge {
+            macaroon_b64: mac_b64.clone(),
+            invoice: invoice.clone(),
+        }
+        let ctx: VerifyContext = VerifyContext {
+            now_unix: 1_750_000_000,
+            service: "quotes",
+            path: "/v1/btc",
+            invoice_sats: 100,
+        }
+        serve_l402_paywall(req, ch, root_key, extract_l402_payment_hash, ctx) { _ =>
+            let trace: str = req.header_value("x-trace") ?? ""
+            HttpResponse { status: 200u16, headers: [], body: "stripped:${trace}" }
+        }?
+    }
+}
+
 priv layer MockRaw402Transport(www_auth: Option<str>): L402Transport {
     fn send(_req: HttpRequest) -> HttpResponse fails { Error } {
         let hdrs: Vec<HttpHeader> = []
@@ -716,35 +900,61 @@ priv layer MockRaw402Transport(www_auth: Option<str>): L402Transport {
     }
 }
 
-test "fetch_with_l402 enforces hard max_sats cap, network pinning, and pre-payment validation without calling payer" {
+test "fetch_with_l402 enforces https transport, hash binding, hard max_sats cap, and network pinning without calling payer" {
     let root_key: [u8; 32] = make_test_key(0x71u8)
     let preimage: [u8; 32] = make_test_preimage(0x81u8)
+    let pay_hash: [u8; 32] = std.crypto.sha256(preimage)
     let mac_b64: str = make_valid_macaroon_b64(root_key, preimage)?
 
-    // 1. Direct 200 pass-through never calls LightningPayer.
+    // 1. Direct 200 pass-through (lowercase and uppercase HTTPS scheme) never calls LightningPayer.
     provide { MockDirect200Transport, PanicIfPaidPayer } {
         let out: L402FetchOutcome = fetch_with_l402("https://api.example.com/v1/free", 100, LightningNetwork.Mainnet)?
         assert out.response.status == 200u16 && !out.paid && out.amount_msats.is_none() && out.preimage.is_none()
+        let out_upper: L402FetchOutcome = fetch_with_l402("HTTPS://api.example.com/v1/free", 100, LightningNetwork.Mainnet)?
+        assert out_upper.response.status == 200u16 && !out_upper.paid
     }
 
-    // 2. Exact cap boundary: 1u = 100_000 msats = 100 sats with max_sats = 100 succeeds!
-    let inv_100sat: str = make_bolt11("lnbc1u", MIN_BOLT11_DATA_LEN)
+    // 2. Exact cap boundary: 1u = 100_000 msats = 100 sats with max_sats = 100 and matching payment_hash succeeds!
+    let inv_100sat: str = make_bolt11_with_hash("lnbc1u", pay_hash)
     provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_100sat.clone()), FixedPreimagePayer(preimage) } {
         let req: HttpRequest = HttpRequest {
             method: "GET",
             url: "https://api.example.com/v1/btc",
-            headers: [
-                HttpHeader { name: "X-Trace", value: "t42" },
-                HttpHeader { name: "Authorization", value: "L402 stale:00" },
-            ],
+            headers: [HttpHeader { name: "X-Trace", value: "t42" }],
         }
         let out: L402FetchOutcome = fetch_request_with_l402(req, 100, LightningNetwork.Mainnet)?
         assert out.response.status == 200u16 && out.response.body == "secret:t42"
         assert out.paid && out.amount_msats == .Some(100_000) && out.preimage == .Some(preimage)
     }
 
+    // 2b. Prior Authorization header is stripped (no duplicate Authorization) on 402 retry.
+    provide { MockStripPriorAuthTransport(root_key, mac_b64.clone(), inv_100sat.clone()), FixedPreimagePayer(preimage) } {
+        let req: HttpRequest = HttpRequest {
+            method: "GET",
+            url: "https://api.example.com/v1/btc",
+            headers: [
+                HttpHeader { name: "X-Trace", value: "t99" },
+                HttpHeader { name: "Authorization", value: "Bearer upstream-old" },
+            ],
+        }
+        let out: L402FetchOutcome = fetch_request_with_l402(req, 100, LightningNetwork.Mainnet)?
+        assert out.response.status == 200u16 && out.response.body == "stripped:t99" && out.paid
+    }
+
+    // 2c. Regression (L402 §4.1): Stale/invalid L402 credential receives 401 from serve_l402_paywall
+    // and MUST NOT trigger automatic Lightning payment!
+    provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_100sat.clone()), PanicIfPaidPayer } {
+        let stale_req: HttpRequest = HttpRequest {
+            method: "GET",
+            url: "https://api.example.com/v1/btc",
+            headers: [HttpHeader { name: "Authorization", value: "L402 stale:00" }],
+        }
+        let out: L402FetchOutcome = fetch_request_with_l402(stale_req, 100, LightningNetwork.Mainnet)?
+        assert out.response.status == 401u16 && !out.paid && out.preimage.is_none()
+    }
+
     // 3. Over cap by 1 msat (100_001 msats = 1_000_010p -> ceil 101 sats > 100 max_sats) rejects WITHOUT calling payer!
-    let inv_over_1msat: str = make_bolt11("lnbc1000010p", MIN_BOLT11_DATA_LEN)
+    let inv_over_1msat: str = make_bolt11_with_hash("lnbc1000010p", pay_hash)
     provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_over_1msat), PanicIfPaidPayer } {
         let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
         assert res == .Err(Error.SpendLimitExceeded)
@@ -757,7 +967,7 @@ test "fetch_with_l402 enforces hard max_sats cap, network pinning, and pre-payme
     }
 
     // 5. Amountless invoice rejects fail-closed WITHOUT calling payer!
-    let inv_no_amt: str = make_bolt11("lnbc", MIN_BOLT11_DATA_LEN)
+    let inv_no_amt: str = make_bolt11_with_hash("lnbc", pay_hash)
     provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_no_amt), PanicIfPaidPayer } {
         let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
         assert res == .Err(Error.InvalidBolt11)
@@ -770,6 +980,37 @@ test "fetch_with_l402 enforces hard max_sats cap, network pinning, and pre-payme
         assert res == .Err(Error.InvalidMacaroonEncoding)
     }
 
+    // 6b. Macaroon without canonical 66-byte v0 L402 identifier rejects WITHOUT calling payer!
+    let non_v0_mac: Macaroon = mint_macaroon(root_key, "api.blood-finance.dev", "short-id")
+    let non_v0_b64: str = encode_macaroon_base64(non_v0_mac)?
+    provide { MockPaywalledTransport(root_key, non_v0_b64, inv_100sat.clone()), PanicIfPaidPayer } {
+        let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
+        assert res == .Err(Error.InvalidMacaroonEncoding)
+    }
+
+    // 6c. Regression (L402 §5.1): Mismatched invoice payment_hash vs macaroon v0 identifier payment_hash
+    // MUST fail PaymentHashMismatch BEFORE calling LightningPayer!
+    let other_hash: [u8; 32] = std.crypto.sha256(make_test_preimage(0x82u8))
+    let inv_wrong_hash: str = make_bolt11_with_hash("lnbc1u", other_hash)
+    provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_wrong_hash), PanicIfPaidPayer } {
+        let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
+        assert res == .Err(Error.PaymentHashMismatch)
+    }
+
+    // 6d. BOLT-11 invoice missing a `p` payment_hash field rejects InvalidBolt11 BEFORE calling LightningPayer!
+    let inv_no_hash: str = make_bolt11("lnbc1u", MIN_BOLT11_DATA_LEN)
+    provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_no_hash), PanicIfPaidPayer } {
+        let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
+        assert res == .Err(Error.InvalidBolt11)
+    }
+
+    // 6e. Payer returning a bogus preimage that does not match payment_hash fails PaymentHashMismatch!
+    let wrong_preimage: [u8; 32] = make_test_preimage(0x82u8)
+    provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_100sat.clone()), FixedPreimagePayer(wrong_preimage) } {
+        let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
+        assert res == .Err(Error.PaymentHashMismatch)
+    }
+
     // 7. Missing WWW-Authenticate header fails InvalidHeader WITHOUT calling payer!
     provide { MockRaw402Transport(.None), PanicIfPaidPayer } {
         let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
@@ -780,6 +1021,25 @@ test "fetch_with_l402 enforces hard max_sats cap, network pinning, and pre-payme
     provide { MockPaywalledTransport(root_key, mac_b64.clone(), inv_100sat), FailingPayer } {
         let res: Result<L402FetchOutcome, Error> = try fetch_with_l402("https://api.example.com/v1/btc", 100, LightningNetwork.Mainnet)
         assert res == .Err(Error.PaymentFailed)
+    }
+
+    // 9. Regression (L402 §9.1): Non-https:// URLs rejected with InsecureTransport BEFORE transport send or payment!
+    let del_str: str = std.text.from_utf8_slice([0x7Fu8])?
+    let insecure_urls: [str; 8] = [
+        "http://api.example.com/v1/btc",
+        "HTTP://api.example.com/v1/btc",
+        "ftp://api.example.com/v1/btc",
+        "",
+        "https://",
+        "https:///v1/btc",
+        "https:// api.example.com/v1/btc",
+        "https://${del_str}api.example.com/v1/btc",
+    ]
+    provide { PanicIfSentTransport, PanicIfPaidPayer } {
+        for i in 0..8 {
+            let res: Result<L402FetchOutcome, Error> = try fetch_with_l402(insecure_urls[i], 100, LightningNetwork.Mainnet)
+            assert res == .Err(Error.InsecureTransport)
+        }
     }
 }
 
@@ -836,9 +1096,10 @@ test "seeded fuzz: macaroon, bolt11, and L402 codecs roundtrip and never trap on
     let mult_idx: u64 = t.pick(4)
     let base_amt: u64 = 1 + t.pick(10_000)
     let amt_val: u64 = if mult_idx == 3 { base_amt * 10 } else { base_amt }
-    let inv: str = make_bolt11("${nets[net_idx]}${amt_val}${mults[mult_idx]}", MIN_BOLT11_DATA_LEN + t.pick(32))
+    let inv: str = make_bolt11_with_hash("${nets[net_idx]}${amt_val}${mults[mult_idx]}", pay_hash)
     let info: Bolt11Info = parse_bolt11_prefix(inv)?
     assert info.amount_msats.is_some()
+    assert extract_bolt11_payment_hash(inv)? == pay_hash
     let ch_hdr: str = format_www_authenticate(L402Challenge { macaroon_b64: mac_b64, invoice: inv.clone() })?
     let parsed_ch: L402Challenge = parse_www_authenticate(ch_hdr)?
     assert parsed_ch.invoice == inv
@@ -857,6 +1118,7 @@ test "seeded fuzz: macaroon, bolt11, and L402 codecs roundtrip and never trap on
         let _ = try decode_macaroon_bytes(raw)
         let _ = try decode_macaroon_base64(s)
         let _ = try parse_bolt11_prefix(s)
+        let _ = try extract_bolt11_payment_hash(s)
         let _ = try parse_www_authenticate(s)
         let _ = try parse_authorization(s)
         let _ = try verify_l402_request(s, root_key, extract_l402_payment_hash, ctx)

@@ -379,9 +379,34 @@ pub fn verify_l402_request(
     }
 }
 
+priv fn is_https_url(url: str) -> bool {
+    let b: [u8] = url
+    if b.len() <= 8 {
+        return false
+    }
+    let scheme: str = url[0..8].clone()
+    if !eq_ascii_ci(scheme, "https://") {
+        return false
+    }
+    let host_first: u8 = b[8]
+    host_first > 0x20u8 && host_first < 0x7Fu8 && host_first != '/'
+}
+
+priv fn unauthorized_reason(err: Error) -> str {
+    match err {
+        Error.InvalidHeader => "Unauthorized: invalid L402 Authorization header"
+        Error.InvalidSignature => "Unauthorized: invalid macaroon signature"
+        Error.UnsatisfiedCaveat => "Unauthorized: unsatisfied macaroon caveat"
+        Error.PaymentHashMismatch => "Unauthorized: invalid preimage"
+        _ => "Unauthorized: invalid L402 macaroon"
+    }
+}
+
 /// Server-side L402 paywall middleware.
-/// Returns `402 Payment Required` with `WWW-Authenticate` when `Authorization` is missing or invalid;
-/// invokes `on_authorized(verified)` only after cryptographic verification of macaroon + caveats + preimage.
+/// Returns `402 Payment Required` with `WWW-Authenticate` strictly when `Authorization` is missing.
+/// When an `Authorization` credential is present but fails parsing, signature, caveat, or preimage
+/// verification, returns `401 Unauthorized` with a failure reason (without triggering automatic re-payment).
+/// Invokes `on_authorized(verified)` only after cryptographic verification of macaroon + caveats + preimage.
 pub fn serve_l402_paywall(
     req: HttpRequest,
     challenge: L402Challenge,
@@ -408,29 +433,34 @@ pub fn serve_l402_paywall(
         ctx,
     ) {
         .Ok(v) => v
-        .Err(_) => {
+        .Err(err) => {
             return HttpResponse {
-                status: 402u16,
-                headers: [HttpHeader { name: HEADER_WWW_AUTHENTICATE, value: www_auth }],
-                body: "Payment Required",
+                status: 401u16,
+                headers: [],
+                body: unauthorized_reason(err),
             }
         }
     }
     on_authorized(verified)
 }
 
-/// Sends an `HttpRequest` through `L402Transport`; on `402 Payment Required`:
-/// 1. Strictly parses `WWW-Authenticate` (`L402` or legacy `LSAT`).
-/// 2. Pre-validates the Base64 V2 macaroon encoding before paying.
-/// 3. Strictly parses the BOLT-11 invoice prefix & exact millisatoshi amount.
-/// 4. Enforces `expected_network` pinning and hard `max_sats` spend ceiling (`ceil(msats / 1000) <= max_sats`)
-///    BEFORE invoking `LightningPayer.pay_invoice`.
-/// 5. Strips any prior `Authorization` header, attaches `L402 <macaroon_b64>:<preimage_hex>`, and retries.
+/// Sends an `HttpRequest` over `https://` via `L402Transport`; on `402 Payment Required`:
+/// 1. Enforces `https://` transport before sending requests, paying, or transmitting bearer credentials.
+/// 2. Strictly parses `WWW-Authenticate` (`L402` or legacy `LSAT`).
+/// 3. Decodes the Base64 V2 macaroon and canonical L402 v0 identifier `payment_hash`.
+/// 4. Strictly parses the BOLT-11 invoice prefix, exact millisatoshi amount, and `p` `payment_hash`.
+/// 5. Enforces `expected_network` pinning, hard `max_sats` spend ceiling (`ceil(msats / 1000) <= max_sats`),
+///    and exact macaroon-to-invoice `payment_hash` equality BEFORE invoking `LightningPayer.pay_invoice`.
+/// 6. Verifies `SHA-256(preimage) == payment_hash`, strips any prior `Authorization` header,
+///    attaches `L402 <macaroon_b64>:<preimage_hex>`, and retries.
 pub fn fetch_request_with_l402(
     req: HttpRequest,
     max_sats: u64,
     expected_network: LightningNetwork,
 ) -> L402FetchOutcome needs { L402Transport, LightningPayer } fails { Error } {
+    if !is_https_url(req.url) {
+        fail Error.InsecureTransport
+    }
     let first: HttpResponse = L402Transport.send(req)?
     if first.status != 402u16 {
         return L402FetchOutcome { response: first }
@@ -440,7 +470,8 @@ pub fn fetch_request_with_l402(
         .None => fail Error.InvalidHeader
     }
     let challenge: L402Challenge = parse_www_authenticate(www_auth)?
-    let _ = decode_macaroon_base64(challenge.macaroon_b64)?
+    let mac: Macaroon = decode_macaroon_base64(challenge.macaroon_b64)?
+    let mac_id: L402Identifier = decode_l402_identifier(mac.identifier)?
     let bolt11: Bolt11Info = parse_bolt11_prefix(challenge.invoice)?
     if bolt11.network != expected_network {
         fail Error.NetworkMismatch
@@ -452,8 +483,15 @@ pub fn fetch_request_with_l402(
     if msats_to_sats_ceil(msats) > max_sats {
         fail Error.SpendLimitExceeded
     }
+    let invoice_payment_hash: [u8; 32] = extract_bolt11_payment_hash(challenge.invoice)?
+    if !std.crypto.ct_eq(mac_id.payment_hash, invoice_payment_hash) {
+        fail Error.PaymentHashMismatch
+    }
 
     let preimage: [u8; 32] = LightningPayer.pay_invoice(challenge.invoice, max_sats)?
+    if !verify_preimage(preimage, invoice_payment_hash) {
+        fail Error.PaymentHashMismatch
+    }
     let auth_val: str = format_authorization(L402Token {
         macaroon_b64: challenge.macaroon_b64,
         preimage,
@@ -480,9 +518,9 @@ pub fn fetch_request_with_l402(
     }
 }
 
-/// Performs an HTTP `GET` to `url` via `L402Transport`, automatically handling `402 Payment Required`
-/// challenges while enforcing `expected_network` pinning and the hard `max_sats` spend ceiling
-/// before calling `LightningPayer`.
+/// Performs an HTTPS `GET` to `url` via `L402Transport`, automatically handling `402 Payment Required`
+/// challenges while enforcing `https://` transport, macaroon-to-invoice `payment_hash` binding,
+/// `expected_network` pinning, and the hard `max_sats` spend ceiling before calling `LightningPayer`.
 pub fn fetch_with_l402(
     url: str,
     max_sats: u64,

@@ -7,7 +7,7 @@
 High-priority issues for `blood-l402` include:
 - Any bypass of macaroon HMAC-SHA256 verification, caveat attenuation chaining, or fail-closed caveat evaluation (`expires_at`, `service`, `path_prefix`, `max_sats`, unknown/malformed caveats)
 - Any `SHA-256(preimage)` payment-hash binding bypass in `verify_preimage` or `verify_l402_request`
-- Any path where `fetch_with_l402` / `fetch_request_with_l402` invokes `LightningPayer.pay_invoice` when the invoice exceeds `max_sats` (including sub-sat millisatoshi rounding), targets the wrong `LightningNetwork`, omits an amount, or pairs with an invalid macaroon
+- Any path where `fetch_with_l402` / `fetch_request_with_l402` sends requests or bearer credentials over non-`https://` transport, or invokes `LightningPayer.pay_invoice` when the invoice exceeds `max_sats` (including sub-sat millisatoshi rounding), targets the wrong `LightningNetwork`, omits an amount, fails `payment_hash` equality with the macaroon v0 identifier, or pairs with an invalid macaroon
 - BOLT-11 integer overflow, sub-millisatoshi truncation, mixed-case acceptance, or header-injection (`WWW-Authenticate` / `Authorization`) bypasses
 - Any accidental capability creep out of `caps: []`
 
